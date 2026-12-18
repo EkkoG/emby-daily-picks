@@ -32,6 +32,8 @@ namespace Emby.DailyPicks.Engine
     public class UserPickSlate
     {
         public string LastDate { get; set; } = string.Empty;
+        public bool UsedLlm { get; set; }
+        public string Theme { get; set; } = string.Empty;
         public List<long> ItemIds { get; set; } = new List<long>();
         public Dictionary<string, string> RecentKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
@@ -620,6 +622,8 @@ namespace Emby.DailyPicks.Engine
                 copy[kv.Key] = new UserPickSlate
                 {
                     LastDate = kv.Value.LastDate ?? string.Empty,
+                    UsedLlm = kv.Value.UsedLlm,
+                    Theme = kv.Value.Theme ?? string.Empty,
                     ItemIds = kv.Value.ItemIds != null ? new List<long>(kv.Value.ItemIds) : new List<long>(),
                     RecentKeys = kv.Value.RecentKeys != null
                         ? new Dictionary<string, string>(kv.Value.RecentKeys, StringComparer.OrdinalIgnoreCase)

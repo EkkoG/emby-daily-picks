@@ -178,6 +178,11 @@ namespace Emby.DailyPicks.Configuration
         public bool EnablePerUserPicks { get; set; } = false;
 
         /// <summary>
+        /// Also apply LLM semantic reranking to each active user's personalized picks when UseLlm &amp; EnablePerUserPicks are enabled.
+        /// </summary>
+        public bool EnablePerUserLlm { get; set; } = true;
+
+        /// <summary>
         /// Deduplicate multiple versions of the same movie/series by ProviderId or normalized title.
         /// </summary>
         public bool DedupByWork { get; set; } = true;

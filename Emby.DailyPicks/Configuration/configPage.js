@@ -305,6 +305,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fWriteOverview').checked = r.WriteBoxSetOverview !== false;
             view.querySelector('#fCuratorPrompt').value = r.CuratorPrompt || '';
             view.querySelector('#fEnablePerUser').checked = !!r.EnablePerUserPicks;
+            view.querySelector('#fEnablePerUserLlm').checked = r.EnablePerUserLlm !== false;
             view.querySelector('#fEnabled').checked = r.Enabled !== false;
             view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
 
@@ -367,6 +368,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 WriteBoxSetOverview: !!view.querySelector('#fWriteOverview').checked,
                 CuratorPrompt: (view.querySelector('#fCuratorPrompt').value || '').trim(),
                 EnablePerUserPicks: !!view.querySelector('#fEnablePerUser').checked,
+                EnablePerUserLlm: !!view.querySelector('#fEnablePerUserLlm').checked,
                 DedupByWork: !!view.querySelector('#fDedupByWork').checked
             };
         }
