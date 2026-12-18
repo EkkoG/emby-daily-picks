@@ -16,16 +16,30 @@ namespace Emby.DailyPicks.Engine
         public double? CommunityRating { get; set; }
         public double? CriticRating { get; set; }
         public int? ProductionYear { get; set; }
+        public DateTime? PremiereDateUtc { get; set; }
         public DateTime? DateCreatedUtc { get; set; }
+        public int? RuntimeMinutes { get; set; }
         public List<string> Genres { get; set; } = new List<string>();
         public List<string> Tags { get; set; } = new List<string>();
         public List<string> Studios { get; set; } = new List<string>();
         public List<string> People { get; set; } = new List<string>();
+        public List<string> ProductionLocations { get; set; } = new List<string>();
+        public string Region { get; set; } = string.Empty;
         public string LeadPerson { get; set; } = string.Empty;
         public string DedupKey { get; set; } = string.Empty;
         public string OverviewSnippet { get; set; } = string.Empty;
         public int OverviewLength { get; set; }
+        public double QualitySpecScore { get; set; }
+        public string QualityBadge { get; set; } = string.Empty;
         public int GlobalPlayUsers { get; set; }
+        public int GlobalFavoriteUsers { get; set; }
+        public int RecentPeerPlayUsers { get; set; }
+        public string AnniversaryNote { get; set; } = string.Empty;
+        public string BirthdayPersonNote { get; set; } = string.Empty;
+        public bool IsDustyGem { get; set; }
+        public bool IsCultGem { get; set; }
+        public bool IsNostalgiaRewatch { get; set; }
+        public bool IsPostBingeMatch { get; set; }
         public bool IsPlayed { get; set; }
     }
 

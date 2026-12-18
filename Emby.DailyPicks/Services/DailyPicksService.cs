@@ -349,14 +349,19 @@ namespace Emby.DailyPicks.Services
                 }
             }
 
-            var candidates = LoadCandidatesForRule(rule);
+            var candidates = LoadCandidatesForRule(rule, todayLocal);
 
             List<UserInteraction> interactions = null;
             List<CandidateItem> profileContext = null;
             if (isSmart || wantLlm || wantPerUser)
             {
-                (interactions, profileContext) = LoadSmartInteractions(rule, candidates);
+                (interactions, profileContext) = LoadSmartInteractions(rule, candidates, todayLocal);
                 PopulateGlobalPlayCounts(candidates, interactions);
+            }
+
+            if (rule.EnableRichDimensions && (isSmart || wantLlm || wantPerUser))
+            {
+                AnnotateBirthdayPeople(candidates, todayLocal);
             }
 
             // When LLM reranking is enabled, recall an expanded SmartTaste pool (60-90 items) first
@@ -390,7 +395,10 @@ namespace Emby.DailyPicks.Services
                 try
                 {
                     var tasteSeeds = ExtractTasteSeeds(rule, profileContext, interactions);
-                    var userPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount);
+                    var recentFinished = rule.EnableRichDimensions
+                        ? ExtractRecentFinished(rule.ProfileUserId, profileContext, interactions, DateTime.UtcNow)
+                        : null;
+                    var userPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished);
                     var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, userPrompt, cancellationToken)
                         .ConfigureAwait(false);
 
@@ -548,7 +556,7 @@ namespace Emby.DailyPicks.Services
             return new[] { "Movie" };
         }
 
-        private List<CandidateItem> LoadCandidatesForRule(PickRule rule)
+        private List<CandidateItem> LoadCandidatesForRule(PickRule rule, DateTime todayLocal)
         {
             var query = new InternalItemsQuery
             {
@@ -637,7 +645,7 @@ namespace Emby.DailyPicks.Services
                     }
                 }
 
-                candidates.Add(BuildCandidateItem(item, genres, tags, isPlayed));
+                candidates.Add(BuildCandidateItem(item, genres, tags, isPlayed, todayLocal));
             }
 
             return candidates;
@@ -645,7 +653,8 @@ namespace Emby.DailyPicks.Services
 
         private (List<UserInteraction> Interactions, List<CandidateItem> ProfileContext) LoadSmartInteractions(
             PickRule rule,
-            List<CandidateItem> eligibleCandidates)
+            List<CandidateItem> eligibleCandidates,
+            DateTime todayLocal)
         {
             var interactions = new List<UserInteraction>();
             var contextById = new Dictionary<long, CandidateItem>(eligibleCandidates.Count);
@@ -657,6 +666,7 @@ namespace Emby.DailyPicks.Services
             var users = _userManager.GetUserList(new UserQuery()) ?? Array.Empty<User>();
             var includeTypes = GetIncludeTypesForRule(rule);
             var parentIds = ParseLibraryIds(rule.LibraryIds);
+            var abandonedCutoffUtc = DateTime.UtcNow.AddDays(-30);
 
             foreach (var u in users)
             {
@@ -668,7 +678,7 @@ namespace Emby.DailyPicks.Services
                 var uidStr = NormalizeUserId(u.Id.ToString("N"));
                 var seenForUser = new HashSet<long>();
 
-                void CollectFromQuery(bool favoritesOnly)
+                void CollectFromQuery(int mode) // 0=fav, 1=played, 2=resumable(abandoned)
                 {
                     var q = new InternalItemsQuery
                     {
@@ -677,14 +687,9 @@ namespace Emby.DailyPicks.Services
                         Recursive = true,
                         IsVirtualItem = false,
                     };
-                    if (favoritesOnly)
-                    {
-                        q.IsFavorite = true;
-                    }
-                    else
-                    {
-                        q.IsPlayed = true;
-                    }
+                    if (mode == 0) q.IsFavorite = true;
+                    else if (mode == 1) q.IsPlayed = true;
+                    else q.IsResumable = true;
 
                     if (parentIds.Length > 0)
                     {
@@ -700,7 +705,20 @@ namespace Emby.DailyPicks.Services
                         }
 
                         var ud = _userDataManager.GetUserData(u, it);
-                        if (ud == null || (!ud.IsFavorite && !ud.Played && ud.PlayCount <= 0))
+                        if (ud == null)
+                        {
+                            continue;
+                        }
+
+                        var isPositive = ud.IsFavorite || ud.Played || ud.PlayCount > 0;
+                        var isAbandoned = mode == 2
+                            && !ud.IsFavorite
+                            && !ud.Played
+                            && ud.PlaybackPositionTicks > 0
+                            && ud.LastPlayedDate.HasValue
+                            && ud.LastPlayedDate.Value.UtcDateTime <= abandonedCutoffUtc;
+
+                        if (!isPositive && !isAbandoned)
                         {
                             continue;
                         }
@@ -712,6 +730,7 @@ namespace Emby.DailyPicks.Services
                             IsFavorite = ud.IsFavorite,
                             Played = ud.Played,
                             PlayCount = ud.PlayCount,
+                            IsAbandoned = isAbandoned,
                             LastPlayedDateUtc = ud.LastPlayedDate?.UtcDateTime,
                         });
 
@@ -723,24 +742,41 @@ namespace Emby.DailyPicks.Services
                             var tags = it.Tags != null
                                 ? it.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).ToList()
                                 : new List<string>();
-                            contextById[it.InternalId] = BuildCandidateItem(it, genres, tags, ud.Played);
+                            contextById[it.InternalId] = BuildCandidateItem(it, genres, tags, ud.Played, todayLocal);
                         }
                     }
                 }
 
-                CollectFromQuery(favoritesOnly: true);
-                CollectFromQuery(favoritesOnly: false);
+                CollectFromQuery(0);
+                CollectFromQuery(1);
+                if (rule.EnableRichDimensions)
+                {
+                    CollectFromQuery(2);
+                }
             }
 
             return (interactions, contextById.Values.ToList());
         }
 
-        private CandidateItem BuildCandidateItem(BaseItem item, List<string> genres, List<string> tags, bool isPlayed)
+        private CandidateItem BuildCandidateItem(
+            BaseItem item,
+            List<string> genres,
+            List<string> tags,
+            bool isPlayed,
+            DateTime todayLocal)
         {
             var people = ExtractKeyPeople(item);
             var studios = item.Studios != null
                 ? item.Studios.Where(s => !string.IsNullOrWhiteSpace(s)).Take(2).ToList()
                 : new List<string>();
+            var locations = item.ProductionLocations != null
+                ? item.ProductionLocations.Where(l => !string.IsNullOrWhiteSpace(l)).ToList()
+                : new List<string>();
+            var premiereUtc = item.PremiereDate.HasValue ? (DateTime?)item.PremiereDate.Value.UtcDateTime : null;
+            int? runtimeMin = (item.RunTimeTicks.HasValue && item.RunTimeTicks.Value > 0)
+                ? (int?)Math.Max(1, (int)Math.Round(item.RunTimeTicks.Value / 600_000_000.0))
+                : null;
+            var (specScore, specBadge) = DetectQualitySpec(item, tags);
 
             return new CandidateItem
             {
@@ -750,17 +786,146 @@ namespace Emby.DailyPicks.Services
                 CommunityRating = item.CommunityRating.HasValue ? (double?)item.CommunityRating.Value : null,
                 CriticRating = item.CriticRating.HasValue ? (double?)item.CriticRating.Value : null,
                 ProductionYear = item.ProductionYear,
+                PremiereDateUtc = premiereUtc,
                 DateCreatedUtc = item.DateCreated != default ? (DateTime?)item.DateCreated.UtcDateTime : null,
+                RuntimeMinutes = runtimeMin,
                 Genres = genres,
                 Tags = tags,
                 Studios = studios,
                 People = people,
+                ProductionLocations = locations,
+                Region = CalendarContext.NormalizeRegion(locations),
                 LeadPerson = people.Count > 0 ? people[0] : string.Empty,
                 DedupKey = BuildDedupKey(item),
                 OverviewSnippet = BuildCleanOverviewSnippet(item.Overview),
                 OverviewLength = item.Overview?.Length ?? 0,
+                QualitySpecScore = specScore,
+                QualityBadge = specBadge,
+                AnniversaryNote = CalendarContext.ComputeAnniversaryNote(premiereUtc, item.ProductionYear, todayLocal),
                 IsPlayed = isPlayed,
             };
+        }
+
+        private static (double Score, string Badge) DetectQualitySpec(BaseItem item, List<string> tags)
+        {
+            var path = (item.Path ?? string.Empty).ToLowerInvariant();
+            var tagSet = new HashSet<string>(tags ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+            var badges = new List<string>();
+            var score = 0.0;
+
+            if (item.Width >= 3800 || path.Contains("2160p") || path.Contains("4k") || tagSet.Contains("4K"))
+            {
+                score += 0.45;
+                badges.Add("4K");
+            }
+
+            if (path.Contains("dovi") || path.Contains("dv.") || path.Contains("dolby") || tagSet.Contains("杜比视界"))
+            {
+                score += 0.30;
+                badges.Add("杜比视界");
+            }
+            else if (path.Contains("hdr") || tagSet.Contains("HDR"))
+            {
+                score += 0.20;
+                badges.Add("HDR");
+            }
+
+            if (path.Contains("atmos") || tagSet.Contains("全景声"))
+            {
+                score += 0.15;
+                badges.Add("全景声");
+            }
+
+            if (tagSet.Contains("LTX-中字") || tagSet.Contains("精修字幕"))
+            {
+                score += 0.25;
+                badges.Add(tagSet.Contains("LTX-中字") ? "LTX-中字" : "精修字幕");
+            }
+
+            return (Math.Min(1.0, score), string.Join("/", badges));
+        }
+
+        private void AnnotateBirthdayPeople(List<CandidateItem> candidates, DateTime todayLocal)
+        {
+            if (candidates == null || candidates.Count == 0) return;
+            try
+            {
+                var candidateNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var c in candidates)
+                {
+                    if (c.People == null) continue;
+                    foreach (var p in c.People.Take(3))
+                    {
+                        if (!string.IsNullOrWhiteSpace(p)) candidateNames.Add(p);
+                    }
+                }
+
+                if (candidateNames.Count == 0) return;
+
+                var persons = _libraryManager.GetItemList(new InternalItemsQuery
+                {
+                    IncludeItemTypes = new[] { "Person" },
+                    Recursive = true,
+                }) ?? Array.Empty<BaseItem>();
+
+                var birthdayNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in persons)
+                {
+                    if (p == null || string.IsNullOrWhiteSpace(p.Name) || !p.PremiereDate.HasValue) continue;
+                    var nm = p.Name.Trim();
+                    if (!candidateNames.Contains(nm)) continue;
+                    if (CalendarContext.IsBirthdayNear(p.PremiereDate.Value.DateTime, todayLocal, windowDays: 3))
+                    {
+                        birthdayNames.Add(nm);
+                    }
+                }
+
+                if (birthdayNames.Count == 0) return;
+
+                foreach (var c in candidates)
+                {
+                    if (c.People == null) continue;
+                    var hit = c.People.Take(3).FirstOrDefault(p => birthdayNames.Contains(p));
+                    if (!string.IsNullOrEmpty(hit))
+                    {
+                        c.BirthdayPersonNote = $"🎂 主演/导演本周生日({hit})";
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort easter egg; never fail curation
+            }
+        }
+
+        private static List<CandidateItem> ExtractRecentFinished(
+            string profileUserId,
+            List<CandidateItem> profileContext,
+            List<UserInteraction> interactions,
+            DateTime todayUtc)
+        {
+            if (profileContext == null || interactions == null || interactions.Count == 0)
+            {
+                return new List<CandidateItem>();
+            }
+
+            var byId = profileContext.ToDictionary(c => c.InternalId);
+            var cutoff = todayUtc.AddDays(-14);
+            var singleUser = !string.IsNullOrWhiteSpace(profileUserId);
+
+            return interactions
+                .Where(x => x != null
+                            && x.Played
+                            && x.LastPlayedDateUtc.HasValue
+                            && x.LastPlayedDateUtc.Value >= cutoff
+                            && byId.ContainsKey(x.ItemInternalId)
+                            && (!singleUser || string.Equals(x.UserId, profileUserId, StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(x => x.LastPlayedDateUtc.Value)
+                .Select(x => x.ItemInternalId)
+                .Distinct()
+                .Take(4)
+                .Select(id => byId[id])
+                .ToList();
         }
 
         private static string BuildCleanOverviewSnippet(string rawOverview)
@@ -859,9 +1024,11 @@ namespace Emby.DailyPicks.Services
                 return result;
             }
 
-            // Group played items & active users
+            // Group played items, nostalgia rewatch favorites (>=365d old), and active users
             var playedByUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+            var nostalgiaByUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
             var activeUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rewatchCutoffUtc = DateTime.UtcNow.AddDays(-365);
 
             foreach (var x in interactions)
             {
@@ -881,6 +1048,21 @@ namespace Emby.DailyPicks.Services
                     }
 
                     set.Add(x.ItemInternalId);
+
+                    if (rule.EnableRichDimensions &&
+                        rule.AllowNostalgiaRewatch &&
+                        x.IsFavorite &&
+                        x.LastPlayedDateUtc.HasValue &&
+                        x.LastPlayedDateUtc.Value <= rewatchCutoffUtc)
+                    {
+                        if (!nostalgiaByUser.TryGetValue(uid, out var rset))
+                        {
+                            rset = new HashSet<long>();
+                            nostalgiaByUser[uid] = rset;
+                        }
+
+                        rset.Add(x.ItemInternalId);
+                    }
                 }
             }
 
@@ -926,10 +1108,13 @@ namespace Emby.DailyPicks.Services
                         }
 
                         var playedSet = playedByUser.TryGetValue(capturedUid, out var ps) ? ps : null;
-                        var unwatchedPool = (playedSet != null && playedSet.Count > 0)
-                            ? candidates.Where(c => !playedSet.Contains(c.InternalId)).ToList()
+                        var nostalgiaSet = nostalgiaByUser.TryGetValue(capturedUid, out var ns) ? ns : null;
+                        var basePool = (playedSet != null && playedSet.Count > 0)
+                            ? candidates.Where(c => !playedSet.Contains(c.InternalId) || (nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId))).ToList()
                             : candidates;
-                        var userPool = unwatchedPool.Count >= Math.Min(targetCount, 10) ? unwatchedPool : candidates;
+                        var sourcePool = basePool.Count >= Math.Min(targetCount, 10) ? basePool : candidates;
+                        // Shallow clone candidates per user so concurrent per-user flags (IsNostalgiaRewatch, IsPostBingeMatch) never race
+                        var userPool = sourcePool.Select(c => CloneCandidate(c, nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId))).ToList();
 
                         var userRule = CloneRuleWithCount(rule, recallCount);
                         userRule.Id = $"{rule.Id}:u:{capturedUid}";
@@ -968,7 +1153,10 @@ namespace Emby.DailyPicks.Services
                             try
                             {
                                 var userSeeds = ExtractTasteSeeds(userRule, profileContext, interactions);
-                                var prompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount);
+                                var userRecent = rule.EnableRichDimensions
+                                    ? ExtractRecentFinished(capturedUid, profileContext, interactions, DateTime.UtcNow)
+                                    : null;
+                                var prompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent);
                                 var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, prompt, cancellationToken)
                                     .ConfigureAwait(false);
                                 if (llmResp.Success)
@@ -1050,7 +1238,47 @@ namespace Emby.DailyPicks.Services
                 WriteBoxSetOverview = src.WriteBoxSetOverview,
                 EnablePerUserPicks = src.EnablePerUserPicks,
                 EnablePerUserLlm = src.EnablePerUserLlm,
+                EnableRichDimensions = src.EnableRichDimensions,
+                AllowNostalgiaRewatch = src.AllowNostalgiaRewatch,
                 DedupByWork = src.DedupByWork,
+            };
+        }
+
+        private static CandidateItem CloneCandidate(CandidateItem c, bool isNostalgiaRewatch)
+        {
+            return new CandidateItem
+            {
+                InternalId = c.InternalId,
+                Name = c.Name,
+                MediaType = c.MediaType,
+                CommunityRating = c.CommunityRating,
+                CriticRating = c.CriticRating,
+                ProductionYear = c.ProductionYear,
+                PremiereDateUtc = c.PremiereDateUtc,
+                DateCreatedUtc = c.DateCreatedUtc,
+                RuntimeMinutes = c.RuntimeMinutes,
+                Genres = c.Genres,
+                Tags = c.Tags,
+                Studios = c.Studios,
+                People = c.People,
+                ProductionLocations = c.ProductionLocations,
+                Region = c.Region,
+                LeadPerson = c.LeadPerson,
+                DedupKey = c.DedupKey,
+                OverviewSnippet = c.OverviewSnippet,
+                OverviewLength = c.OverviewLength,
+                QualitySpecScore = c.QualitySpecScore,
+                QualityBadge = c.QualityBadge,
+                GlobalPlayUsers = c.GlobalPlayUsers,
+                GlobalFavoriteUsers = c.GlobalFavoriteUsers,
+                RecentPeerPlayUsers = c.RecentPeerPlayUsers,
+                AnniversaryNote = c.AnniversaryNote,
+                BirthdayPersonNote = c.BirthdayPersonNote,
+                IsDustyGem = c.IsDustyGem,
+                IsCultGem = c.IsCultGem,
+                IsNostalgiaRewatch = isNostalgiaRewatch,
+                IsPostBingeMatch = false,
+                IsPlayed = c.IsPlayed,
             };
         }
 

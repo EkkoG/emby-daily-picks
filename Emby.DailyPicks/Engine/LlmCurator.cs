@@ -32,18 +32,19 @@ namespace Emby.DailyPicks.Engine
 
         public static string SystemPrompt =>
             "你是一位品位出众、阅片无数的私人影视策展主编（类似豆瓣/Criterion 资深影评编辑）。\n" +
-            "你的任务是从系统粗召回的真实媒体库候选列表中，结合用户的口味代表作与策展指令，精选出指定数量的今日推荐，并撰写一段有质感的今日策展导语。\n\n" +
+            "你的任务是从系统粗召回的真实媒体库候选列表中，结合今日历法/节日/季节节奏、用户口味代表作、最近刚看完的作品以及策展指令，精选出指定数量的今日推荐，并撰写一段有质感的今日策展导语。\n\n" +
             "严格规则：\n" +
             "1. 你只能从候选列表 `candidates` 中挑选真实存在的 `id`，严禁编造或修改任何 `id`。\n" +
             "2. 严格遵守数量要求 `target_count`（若指定了 `movie_quota` 与 `series_quota`，务必严格满足电影与剧集的数量配比）。\n" +
-            "3. 注重整体观感、调性协调与多样性：避免风格割裂（如无明确需求，勿把低龄少儿动画或剪辑水片混入严肃高分影单），兼顾口味匹配、高口碑经典与少量零播放/低播放冷门遗珠。\n" +
-            "4. 必须严格遵守用户的 `curator_prompt`（策展指令）。\n" +
-            "5. 仅输出一个合法的 JSON 对象，不要 markdown 代码块，不要多余解释，全部使用简体中文：\n" +
+            "3. 注重整体调性协调、地区与情绪调色盘搭配：兼顾硬核烧脑、轻松解压、视觉奇观与情感共鸣，避免一整屏沉重压抑或画风割裂（如无明确需求，勿把低龄少儿动画或剪辑水片混入严肃影单）。\n" +
+            "4. 善用上下文彩蛋但克制自然：若 `calendar_context` 含节日/临近节日或周末长假，可点缀 15%~25% 应景片；若候选带 `anniversary`（周年纪念）、`birthday`（主演/导演生日）、`server_buzz`（友邻热看）、`cult`（高红心小众神作）、`dusty_gem`（吃灰遗珠）、`rewatch`（久违重温）、`post_binge`（刚看完接档）标记，优先挑出最出彩的几部并在导语或入选理由中自然点出。\n" +
+            "5. 必须严格遵守用户的 `curator_prompt`（策展指令）。\n" +
+            "6. 仅输出一个合法的 JSON 对象，不要 markdown 代码块，不要多余解释，全部使用简体中文：\n" +
             "{\n" +
             "  \"theme\": \"4~12字今日微主题（简洁有质感，不带引号）\",\n" +
-            "  \"editorial\": \"80~140字今日策展专栏导语（自然有温度，点出3~5部代表作的氛围与看点，不要机械报流水账）\",\n" +
+            "  \"editorial\": \"90~150字今日策展专栏导语（自然有温度，结合今天的时间/节气氛围与3~5部代表作或彩蛋亮点，不要机械报流水账）\",\n" +
             "  \"picks\": [\n" +
-            "    {\"id\": 12345, \"reason\": \"10~18字入选理由\"}\n" +
+            "    {\"id\": 12345, \"reason\": \"10~20字入选理由\"}\n" +
             "  ]\n" +
             "}";
 
@@ -52,7 +53,8 @@ namespace Emby.DailyPicks.Engine
             IReadOnlyList<CandidateItem> recalledCandidates,
             IReadOnlyList<CandidateItem> tasteSeeds,
             DateTime todayLocal,
-            int targetCount)
+            int targetCount,
+            IReadOnlyList<CandidateItem> recentFinished = null)
         {
             var isMixed = string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase);
             var moviePct = Math.Max(0, Math.Min(100, rule.MovieRatioPercent));
@@ -60,11 +62,31 @@ namespace Emby.DailyPicks.Engine
                 ? (int)Math.Round(targetCount * (moviePct / 100.0))
                 : -1;
             var seriesQuota = movieQuota >= 0 ? Math.Max(0, targetCount - movieQuota) : -1;
+            var cal = rule.EnableRichDimensions ? CalendarContext.Build(todayLocal) : null;
 
-            var sb = new StringBuilder(4096);
+            var sb = new StringBuilder(6144);
             sb.Append("{\n");
             sb.Append($"  \"rule_name\": {JsonString(rule.Name)},\n");
             sb.Append($"  \"today\": {JsonString(todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " " + DayOfWeekZh[(int)todayLocal.DayOfWeek])},\n");
+            if (cal != null)
+            {
+                sb.Append("  \"calendar_context\": {");
+                sb.Append($"\"lunar\":{JsonString(cal.LunarText)},");
+                sb.Append($"\"season\":{JsonString(cal.Season)},");
+                sb.Append($"\"rhythm\":{JsonString(cal.DayRhythm)}");
+                if (!string.IsNullOrEmpty(cal.HolidayLabel))
+                {
+                    sb.Append($",\"holiday\":{JsonString(cal.HolidayLabel)}");
+                }
+
+                if (!string.IsNullOrEmpty(cal.MoodGuidance))
+                {
+                    sb.Append($",\"mood_hint\":{JsonString(cal.MoodGuidance)}");
+                }
+
+                sb.Append("},\n");
+            }
+
             sb.Append($"  \"target_count\": {targetCount},\n");
             sb.Append($"  \"media_types\": {JsonString(rule.MediaTypes ?? "Movie")},\n");
             if (movieQuota >= 0)
@@ -76,6 +98,12 @@ namespace Emby.DailyPicks.Engine
             if (!string.IsNullOrWhiteSpace(rule.CuratorPrompt))
             {
                 sb.Append($"  \"curator_prompt\": {JsonString(rule.CuratorPrompt.Trim())},\n");
+            }
+
+            if (recentFinished != null && recentFinished.Count > 0)
+            {
+                var rf = recentFinished.Take(4).Select(x => JsonString(x.Name)).ToList();
+                sb.Append($"  \"recent_finished_14d\": [{string.Join(", ", rf)}],\n");
             }
 
             sb.Append("  \"taste_seeds\": [");
@@ -115,17 +143,46 @@ namespace Emby.DailyPicks.Engine
                     ? string.Join(",", c.People.Take(3))
                     : (c.LeadPerson ?? string.Empty);
                 var tagsStr = c.Tags != null ? string.Join(",", c.Tags.Take(4)) : string.Empty;
-                var ov = TrimSnippet(c.OverviewSnippet, 88);
+                var ov = TrimSnippet(c.OverviewSnippet, 80);
 
                 sb.Append("    {");
                 sb.Append($"\"id\":{c.InternalId},");
                 sb.Append($"\"type\":{JsonString(c.MediaType)},");
-                sb.Append($"\"title\":{JsonString(TrimSnippet(c.Name, 44))},");
+                sb.Append($"\"title\":{JsonString(TrimSnippet(c.Name, 42))},");
                 sb.Append($"\"year\":{yearStr},");
                 sb.Append($"\"rating\":{ratingStr},");
+                if (c.RuntimeMinutes.HasValue && c.RuntimeMinutes.Value > 0)
+                {
+                    sb.Append($"\"min\":{c.RuntimeMinutes.Value},");
+                }
+
+                if (!string.IsNullOrEmpty(c.Region))
+                {
+                    sb.Append($"\"region\":{JsonString(c.Region)},");
+                }
+
+                if (!string.IsNullOrEmpty(c.QualityBadge))
+                {
+                    sb.Append($"\"spec\":{JsonString(c.QualityBadge)},");
+                }
+
                 sb.Append($"\"plays\":{c.GlobalPlayUsers},");
                 sb.Append($"\"genres\":{JsonString(genresStr)},");
                 sb.Append($"\"cast\":{JsonString(castStr)}");
+
+                var signals = new List<string>();
+                if (!string.IsNullOrEmpty(c.AnniversaryNote)) signals.Add(c.AnniversaryNote);
+                if (!string.IsNullOrEmpty(c.BirthdayPersonNote)) signals.Add(c.BirthdayPersonNote);
+                if (c.RecentPeerPlayUsers >= 2) signals.Add($"友邻近14天热看({c.RecentPeerPlayUsers}人)");
+                if (c.IsCultGem) signals.Add("高红心率小众神作");
+                if (c.IsDustyGem) signals.Add("吃灰高分遗珠");
+                if (c.IsPostBingeMatch) signals.Add("刚看完接档推荐");
+                if (c.IsNostalgiaRewatch) signals.Add("久违重温红心经典");
+                if (signals.Count > 0)
+                {
+                    sb.Append($",\"signals\":{JsonString(string.Join(";", signals))}");
+                }
+
                 if (!string.IsNullOrEmpty(tagsStr))
                 {
                     sb.Append($",\"tags\":{JsonString(tagsStr)}");

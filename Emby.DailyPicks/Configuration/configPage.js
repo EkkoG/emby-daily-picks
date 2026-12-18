@@ -306,6 +306,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fCuratorPrompt').value = r.CuratorPrompt || '';
             view.querySelector('#fEnablePerUser').checked = !!r.EnablePerUserPicks;
             view.querySelector('#fEnablePerUserLlm').checked = r.EnablePerUserLlm !== false;
+            view.querySelector('#fEnableRichDims').checked = r.EnableRichDimensions !== false;
+            view.querySelector('#fAllowRewatch').checked = r.AllowNostalgiaRewatch !== false;
             view.querySelector('#fEnabled').checked = r.Enabled !== false;
             view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
 
@@ -369,6 +371,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 CuratorPrompt: (view.querySelector('#fCuratorPrompt').value || '').trim(),
                 EnablePerUserPicks: !!view.querySelector('#fEnablePerUser').checked,
                 EnablePerUserLlm: !!view.querySelector('#fEnablePerUserLlm').checked,
+                EnableRichDimensions: !!view.querySelector('#fEnableRichDims').checked,
+                AllowNostalgiaRewatch: !!view.querySelector('#fAllowRewatch').checked,
                 DedupByWork: !!view.querySelector('#fDedupByWork').checked
             };
         }

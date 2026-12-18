@@ -309,5 +309,99 @@ namespace Emby.DailyPicks.Tests
             Assert.Contains("权谋与秩序的博弈", ov);
             Assert.Contains("《教父》", ov);
         }
+
+        [Fact]
+        public void CalendarContext_Computes_Exact_ChineseLunar_Holidays_Anniversary_And_Regions()
+        {
+            // 2026-02-16 is Chinese Lunar New Year's Eve (除夕), 2026-02-17 is Spring Festival (春节)
+            var eve = CalendarContext.Build(new DateTime(2026, 2, 16));
+            Assert.Equal("除夕", eve.HolidayLabel);
+            Assert.True(eve.PreferLongRuntime);
+
+            var cny = CalendarContext.Build(new DateTime(2026, 2, 17));
+            Assert.Equal("春节假期", cny.HolidayLabel);
+
+            // 2026-09-25 is Mid-Autumn Festival (农历八月十五)
+            var midAutumn = CalendarContext.Build(new DateTime(2026, 9, 25));
+            Assert.Equal("中秋节", midAutumn.HolidayLabel);
+            Assert.Contains("八月十五", midAutumn.LunarText);
+
+            // 2026-12-22 is 2 days before Christmas Eve -> warm-up label
+            var preXmas = CalendarContext.Build(new DateTime(2026, 12, 22));
+            Assert.Contains("平安夜", preXmas.HolidayLabel);
+            Assert.Equal("冬季", preXmas.Season);
+
+            // Anniversary check (20 years)
+            var anniv = CalendarContext.ComputeAnniversaryNote(new DateTime(2006, 12, 19), 2006, new DateTime(2026, 12, 18));
+            Assert.Contains("20周年", anniv);
+            Assert.Contains("本周上映", anniv);
+
+            // Region normalization
+            Assert.Equal("华语", CalendarContext.NormalizeRegion(new[] { "Hong Kong" }));
+            Assert.Equal("日韩", CalendarContext.NormalizeRegion(new[] { "Japan" }));
+            Assert.Equal("北美", CalendarContext.NormalizeRegion(new[] { "United States of America" }));
+        }
+
+        [Fact]
+        public void SmartTasteV4_Applies_Abandoned_Negative_Feedback_ServerBuzz_And_RewatchCap()
+        {
+            var today = new DateTime(2026, 12, 18);
+            var items = new List<CandidateItem>
+            {
+                // Dropped/abandoned horror seed
+                new CandidateItem { InternalId = 1, Name = "Dropped Horror", MediaType = "Movie", CommunityRating = 8.2, Genres = new List<string> { "恐怖", "血腥" }, LeadPerson = "H1", DedupKey = "k1" },
+                // Similar horror candidate (should be penalized by abandoned negative vector!)
+                new CandidateItem { InternalId = 2, Name = "Another Horror", MediaType = "Movie", CommunityRating = 8.5, Genres = new List<string> { "恐怖", "血腥" }, LeadPerson = "H2", DedupKey = "k2" },
+                // High server-buzz & cult gem sci-fi candidate
+                new CandidateItem { InternalId = 3, Name = "Buzz Cult SciFi", MediaType = "Movie", CommunityRating = 8.5, Genres = new List<string> { "科幻", "悬疑" }, LeadPerson = "S1", DedupKey = "k3" },
+                // 3 nostalgia rewatch candidates (should be capped strictly <= 2!)
+                new CandidateItem { InternalId = 4, Name = "Old Fav 1", MediaType = "Movie", CommunityRating = 9.0, Genres = new List<string> { "剧情" }, LeadPerson = "F1", DedupKey = "k4", IsNostalgiaRewatch = true },
+                new CandidateItem { InternalId = 5, Name = "Old Fav 2", MediaType = "Movie", CommunityRating = 9.0, Genres = new List<string> { "喜剧" }, LeadPerson = "F2", DedupKey = "k5", IsNostalgiaRewatch = true },
+                new CandidateItem { InternalId = 6, Name = "Old Fav 3", MediaType = "Movie", CommunityRating = 9.0, Genres = new List<string> { "动作" }, LeadPerson = "F3", DedupKey = "k6", IsNostalgiaRewatch = true },
+                new CandidateItem { InternalId = 7, Name = "Fresh Drama", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "历史" }, LeadPerson = "D1", DedupKey = "k7" },
+            };
+
+            var interactions = new List<UserInteraction>
+            {
+                // u1 abandoned Horror (1)
+                new UserInteraction { UserId = "u1", ItemInternalId = 1, IsAbandoned = true, LastPlayedDateUtc = today.AddDays(-60) },
+                // 3 peers watched & favorited Buzz Cult SciFi (3) in the last 7 days!
+                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-3) },
+                new UserInteraction { UserId = "u3", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-5) },
+                new UserInteraction { UserId = "u4", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-2) },
+            };
+
+            var rule = new PickRule
+            {
+                Id = "v4test",
+                Name = "V4 Test",
+                MediaTypes = "Movie",
+                MinRating = 8.0,
+                Count = 3,
+                CooldownDays = 0,
+                MaxPerLeadPerson = 1,
+                SelectionMode = "SmartTaste",
+                ProfileUserId = "u1",
+                EnableRichDimensions = true,
+                AllowNostalgiaRewatch = true,
+                ExplorationPercent = 0,
+                DiversityStrength = 0.30,
+            };
+
+            var res = SelectionEngine.SelectDailyItems(
+                rule,
+                items.Where(x => x.InternalId != 1).ToList(),
+                null,
+                today,
+                forceRotate: false,
+                customSeed: 123,
+                profileContextItems: items,
+                interactions: interactions);
+
+            Assert.Equal(3, res.Selected.Count);
+            Assert.Contains(res.Selected, x => x.InternalId == 3); // Buzz + Cult SciFi wins!
+            Assert.DoesNotContain(res.Selected, x => x.InternalId == 2); // Horror penalized by abandoned drop!
+            Assert.True(res.Selected.Count(x => x.IsNostalgiaRewatch) <= 1); // For Count=3, maxRewatchSlots = 1
+        }
     }
 }

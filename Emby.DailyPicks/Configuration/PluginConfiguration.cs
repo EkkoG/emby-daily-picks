@@ -183,6 +183,17 @@ namespace Emby.DailyPicks.Configuration
         public bool EnablePerUserLlm { get; set; } = true;
 
         /// <summary>
+        /// Enable v4.0 rich curation dimensions (Gregorian/Chinese Lunar holidays, season &amp; weekend runtime pacing,
+        /// anniversaries, cast birthdays, post-binge bridge, abandoned negative feedback, nostalgia rewatch, server buzz, cult ratio, region &amp; AV spec).
+        /// </summary>
+        public bool EnableRichDimensions { get; set; } = true;
+
+        /// <summary>
+        /// Allow 1-2 long-unwatched favorited classics (last played >= 1 year ago) back into personalized picks as nostalgia rewatch slots.
+        /// </summary>
+        public bool AllowNostalgiaRewatch { get; set; } = true;
+
+        /// <summary>
         /// Deduplicate multiple versions of the same movie/series by ProviderId or normalized title.
         /// </summary>
         public bool DedupByWork { get; set; } = true;
