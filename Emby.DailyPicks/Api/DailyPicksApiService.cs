@@ -41,6 +41,14 @@ namespace Emby.DailyPicks.Api
         public int TimeoutSeconds { get; set; }
     }
 
+    [Route("/DailyPicks/UserPicks", "GET", Summary = "Get personalized daily pick ItemIds for a user (falls back to shared rule picks)")]
+    [Authenticated]
+    public class GetUserPicksRequest : IReturn<UserPicksLookupResult>
+    {
+        public string RuleId { get; set; }
+        public string UserId { get; set; }
+    }
+
     public class TestLlmResponse
     {
         public bool Success { get; set; }
@@ -72,6 +80,7 @@ namespace Emby.DailyPicks.Api
         public string LastEditorial { get; set; }
         public int CurrentCount { get; set; }
         public int CooldownTrackedCount { get; set; }
+        public int PerUserCount { get; set; }
     }
 
     public class DailyPicksStatusResponse
@@ -168,10 +177,16 @@ namespace Emby.DailyPicks.Api
                     LastEditorial = h?.LastEditorial ?? string.Empty,
                     CurrentCount = h?.TodayItemIds?.Count ?? 0,
                     CooldownTrackedCount = h?.RecentKeys?.Count ?? 0,
+                    PerUserCount = h?.UserPicks?.Count ?? 0,
                 });
             }
 
             return resp;
+        }
+
+        public UserPicksLookupResult Get(GetUserPicksRequest request)
+        {
+            return _service.GetUserPicks(request?.RuleId, request?.UserId);
         }
 
         public Task<object> Post(RunDailyPicksRequest request)

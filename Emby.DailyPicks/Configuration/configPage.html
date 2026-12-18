@@ -110,6 +110,7 @@
                         <select is="emby-select" id="fOutputType" label="输出载体">
                             <option value="BoxSet">Emby 合集 (BoxSet，推荐，全员可见)</option>
                             <option value="Playlist">Emby 播放列表 (Playlist)</option>
+                            <option value="VirtualOnly">仅千人千面接口 (VirtualOnly，零污染，供 emby-virtual-lib 调用)</option>
                         </select>
                     </div>
                     <div class="selectContainer">
@@ -221,6 +222,10 @@
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fEnabled" />
                         <span>启用此规则（参与定时任务每日刷新）</span>
+                    </label>
+                    <label class="checkboxContainer">
+                        <input is="emby-checkbox" type="checkbox" id="fEnablePerUser" />
+                        <span>生成千人千面个人推荐（零污染缓存，供 emby-virtual-lib「为你推荐」按用户动态拉取）</span>
                     </label>
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />

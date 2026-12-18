@@ -166,8 +166,11 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     ? libIds.map(function (id) { return libMap[id] || ('#' + id); }).join(', ')
                     : '全部媒体库';
                 var mediaLabel = r.MediaTypes === 'Series' ? '剧集' : (r.MediaTypes === 'Both' ? '电影+剧集' : '电影');
-                var outLabel = r.OutputType === 'Playlist' ? '播放列表' : '合集';
-                var targetInfo = st && st.LastTargetId ? (' ID:' + st.LastTargetId) : '';
+                var outLabel = r.OutputType === 'Playlist' ? '播放列表' : (r.OutputType === 'VirtualOnly' ? '千人千面接口' : '合集');
+                var targetInfo = st && st.LastTargetId ? (' ID:' + st.LastTargetId) : (' Rule:' + r.Id);
+                var perUserBadge = (st && st.PerUserCount > 0)
+                    ? ('<span class="dp-badge">千人千面 ' + st.PerUserCount + '人</span>')
+                    : '';
                 var lastInfo = st && st.LastDate
                     ? ('上次刷新: ' + st.LastDate + '（当前 ' + st.CurrentCount + ' 项 / 冷却记录 ' + st.CooldownTrackedCount + ' 项）')
                     : '尚未执行过刷新';
@@ -187,6 +190,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                             '<span>' + escapeHtml(r.Name) + '</span>' +
                             '<span class="dp-badge ' + (r.Enabled ? '' : 'dp-badge-muted') + '">' + (r.Enabled ? '已启用' : '已停用') + '</span>' +
                             '<span class="dp-badge dp-badge-blue">' + escapeHtml(outLabel + targetInfo) + '</span>' +
+                            perUserBadge +
                             '<span class="dp-badge dp-badge-muted">' + escapeHtml(mediaLabel + ' · ' + r.Count + '项 · 冷却' + r.CooldownDays + '天') + '</span>' +
                         '</div>' +
                         '<div class="dp-rule-meta">' +
@@ -300,6 +304,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fUseLlm').checked = !!r.UseLlm;
             view.querySelector('#fWriteOverview').checked = r.WriteBoxSetOverview !== false;
             view.querySelector('#fCuratorPrompt').value = r.CuratorPrompt || '';
+            view.querySelector('#fEnablePerUser').checked = !!r.EnablePerUserPicks;
             view.querySelector('#fEnabled').checked = r.Enabled !== false;
             view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
 
@@ -361,6 +366,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 UseLlm: !!view.querySelector('#fUseLlm').checked,
                 WriteBoxSetOverview: !!view.querySelector('#fWriteOverview').checked,
                 CuratorPrompt: (view.querySelector('#fCuratorPrompt').value || '').trim(),
+                EnablePerUserPicks: !!view.querySelector('#fEnablePerUser').checked,
                 DedupByWork: !!view.querySelector('#fDedupByWork').checked
             };
         }

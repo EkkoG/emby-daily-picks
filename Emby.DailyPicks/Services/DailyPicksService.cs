@@ -34,7 +34,18 @@ namespace Emby.DailyPicks.Services
         public bool UsedLlm { get; set; }
         public string Theme { get; set; } = string.Empty;
         public string Editorial { get; set; } = string.Empty;
+        public int PerUserCount { get; set; }
         public string Message { get; set; } = string.Empty;
+    }
+
+    public class UserPicksLookupResult
+    {
+        public string RuleId { get; set; } = string.Empty;
+        public string RuleName { get; set; } = string.Empty;
+        public string UserId { get; set; } = string.Empty;
+        public bool Personalized { get; set; }
+        public string LastDate { get; set; } = string.Empty;
+        public List<string> ItemIds { get; set; } = new List<string>();
     }
 
     public class DailyPicksService
@@ -83,6 +94,85 @@ namespace Emby.DailyPicks.Services
         public DailyPicksHistoryDocument GetHistorySnapshot()
         {
             return CreateHistoryStore().Load();
+        }
+
+        public UserPicksLookupResult GetUserPicks(string ruleIdOrName, string userId)
+        {
+            var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+            var rules = (config.Rules ?? new List<PickRule>())
+                .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Name))
+                .ToList();
+
+            PickRule matched = null;
+            if (!string.IsNullOrWhiteSpace(ruleIdOrName))
+            {
+                matched = rules.FirstOrDefault(r =>
+                    string.Equals(r.Id, ruleIdOrName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(r.Name, ruleIdOrName, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (matched == null)
+            {
+                matched = rules.FirstOrDefault(r => r.Enabled) ?? rules.FirstOrDefault();
+            }
+
+            var normUid = NormalizeUserId(userId);
+            if (matched == null)
+            {
+                return new UserPicksLookupResult { UserId = normUid };
+            }
+
+            var ruleKey = string.IsNullOrWhiteSpace(matched.Id) ? matched.Name : matched.Id;
+            var historyDoc = CreateHistoryStore().Load();
+            if (!historyDoc.Rules.TryGetValue(ruleKey, out var hist) || hist == null)
+            {
+                return new UserPicksLookupResult
+                {
+                    RuleId = matched.Id,
+                    RuleName = matched.Name,
+                    UserId = normUid,
+                };
+            }
+
+            if (!string.IsNullOrEmpty(normUid) &&
+                hist.UserPicks != null &&
+                hist.UserPicks.TryGetValue(normUid, out var slate) &&
+                slate != null &&
+                slate.ItemIds != null &&
+                slate.ItemIds.Count > 0)
+            {
+                return new UserPicksLookupResult
+                {
+                    RuleId = matched.Id,
+                    RuleName = matched.Name,
+                    UserId = normUid,
+                    Personalized = true,
+                    LastDate = slate.LastDate ?? hist.LastDate ?? string.Empty,
+                    ItemIds = slate.ItemIds.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToList(),
+                };
+            }
+
+            return new UserPicksLookupResult
+            {
+                RuleId = matched.Id,
+                RuleName = matched.Name,
+                UserId = normUid,
+                Personalized = false,
+                LastDate = hist.LastDate ?? string.Empty,
+                ItemIds = (hist.TodayItemIds ?? new List<long>())
+                    .Select(id => id.ToString(CultureInfo.InvariantCulture))
+                    .ToList(),
+            };
+        }
+
+        private static string NormalizeUserId(string userId)
+        {
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                return string.Empty;
+            }
+
+            return userId.Trim().Replace("-", string.Empty).ToLowerInvariant();
         }
 
         public async Task<LlmCallResult> TestLlmAsync(LlmSettings overrideSettings, CancellationToken cancellationToken)
@@ -175,10 +265,14 @@ namespace Emby.DailyPicks.Services
             historyDoc.Rules.TryGetValue(ruleKey, out var prevHistory);
             var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var isPlaylist = string.Equals(rule.OutputType, "Playlist", StringComparison.OrdinalIgnoreCase);
+            var isVirtualOnly = string.Equals(rule.OutputType, "VirtualOnly", StringComparison.OrdinalIgnoreCase);
+            var wantPerUser = rule.EnablePerUserPicks || isVirtualOnly;
             var targetCount = Math.Max(1, rule.Count > 0 ? rule.Count : 30);
 
-            // Fast-path: if already refreshed today and not forceRotate, verify cached IDs directly without full library scan
+            // Fast-path: if already refreshed today and not forceRotate (and per-user picks already exist if requested)
+            var hasPerUserIfNeeded = !wantPerUser || (prevHistory?.UserPicks != null && prevHistory.UserPicks.Count > 0);
             if (!forceRotate &&
+                hasPerUserIfNeeded &&
                 prevHistory != null &&
                 string.Equals(prevHistory.LastDate, todayStr, StringComparison.Ordinal) &&
                 prevHistory.TodayItemIds != null &&
@@ -190,14 +284,14 @@ namespace Emby.DailyPicks.Services
 
                 if (aliveIds.Length >= Math.Min(targetCount, Math.Max(1, prevHistory.TodayItemIds.Count / 2)))
                 {
-                    string fastTargetId;
-                    int fastAdded;
-                    int fastRemoved;
+                    string fastTargetId = string.Empty;
+                    int fastAdded = 0;
+                    int fastRemoved = 0;
                     if (isPlaylist)
                     {
                         (fastTargetId, fastAdded, fastRemoved) = await SyncPlaylistAsync(rule, aliveIds, cancellationToken).ConfigureAwait(false);
                     }
-                    else
+                    else if (!isVirtualOnly)
                     {
                         (fastTargetId, fastAdded, fastRemoved) = await SyncBoxSetAsync(rule, aliveIds).ConfigureAwait(false);
                     }
@@ -205,11 +299,13 @@ namespace Emby.DailyPicks.Services
                     prevHistory.LastTargetId = fastTargetId ?? string.Empty;
                     historyDoc.Rules[ruleKey] = prevHistory;
 
-                    var fastText = $"今日已刷新，保持 {aliveIds.Length} 项（新增 {fastAdded}，移出 {fastRemoved}）";
+                    var fastPerUser = prevHistory.UserPicks?.Count ?? 0;
+                    var fastPerUserPart = fastPerUser > 0 ? $"，千人千面 {fastPerUser} 人" : string.Empty;
+                    var fastText = $"今日已刷新，保持 {aliveIds.Length} 项（新增 {fastAdded}，移出 {fastRemoved}{fastPerUserPart}）";
                     _logger.Info(
                         "DailyPicks [{0}] -> {1} (id={2}): {3}",
                         rule.Name,
-                        isPlaylist ? "Playlist" : "BoxSet",
+                        isVirtualOnly ? "VirtualOnly" : (isPlaylist ? "Playlist" : "BoxSet"),
                         fastTargetId,
                         fastText);
 
@@ -217,7 +313,7 @@ namespace Emby.DailyPicks.Services
                     {
                         RuleId = rule.Id,
                         RuleName = rule.Name,
-                        OutputType = isPlaylist ? "Playlist" : "BoxSet",
+                        OutputType = isVirtualOnly ? "VirtualOnly" : (isPlaylist ? "Playlist" : "BoxSet"),
                         TargetId = fastTargetId ?? string.Empty,
                         EligibleCount = aliveIds.Length,
                         FreshCount = aliveIds.Length,
@@ -226,6 +322,7 @@ namespace Emby.DailyPicks.Services
                         RemovedCount = fastRemoved,
                         Rotated = false,
                         Skipped = fastAdded == 0 && fastRemoved == 0,
+                        PerUserCount = fastPerUser,
                         Message = fastText,
                     };
                 }
@@ -240,7 +337,7 @@ namespace Emby.DailyPicks.Services
 
             List<UserInteraction> interactions = null;
             List<CandidateItem> profileContext = null;
-            if (isSmart || wantLlm)
+            if (isSmart || wantLlm || wantPerUser)
             {
                 (interactions, profileContext) = LoadSmartInteractions(rule, candidates);
                 PopulateGlobalPlayCounts(candidates, interactions);
@@ -337,15 +434,36 @@ namespace Emby.DailyPicks.Services
 
             var selectedIds = finalSelected.Select(x => x.InternalId).ToArray();
 
-            string targetId;
-            int added;
-            int removed;
+            // Compute zero-pollution per-user personalized SmartTaste slates in memory (reuses loaded candidates & interactions)
+            var perUserCount = 0;
+            if (wantPerUser && interactions != null && interactions.Count > 0)
+            {
+                var updatedUserPicks = ComputePerUserSlates(
+                    rule,
+                    candidates,
+                    profileContext,
+                    interactions,
+                    prevHistory?.UserPicks,
+                    todayLocal,
+                    forceRotate);
+                selection.UpdatedHistory.UserPicks = updatedUserPicks;
+                perUserCount = updatedUserPicks.Count;
+            }
+            else if (prevHistory?.UserPicks != null)
+            {
+                selection.UpdatedHistory.UserPicks = prevHistory.UserPicks;
+                perUserCount = prevHistory.UserPicks.Count;
+            }
+
+            string targetId = string.Empty;
+            int added = 0;
+            int removed = 0;
 
             if (isPlaylist)
             {
                 (targetId, added, removed) = await SyncPlaylistAsync(rule, selectedIds, cancellationToken).ConfigureAwait(false);
             }
-            else
+            else if (!isVirtualOnly)
             {
                 (targetId, added, removed) = await SyncBoxSetAsync(rule, selectedIds, boxSetOverview).ConfigureAwait(false);
             }
@@ -357,14 +475,16 @@ namespace Emby.DailyPicks.Services
                 ? "SmartTaste+LLM"
                 : (isSmart ? "SmartTaste" : (rule.SelectionMode ?? "Balanced"));
             var themePart = !string.IsNullOrWhiteSpace(theme) ? $"｜主题「{theme}」" : string.Empty;
+            var perUserPart = perUserCount > 0 ? $"｜千人千面 {perUserCount} 人" : string.Empty;
+            var outTypeLabel = isVirtualOnly ? "VirtualOnly" : (isPlaylist ? "Playlist" : "BoxSet");
             var statusText = selection.Rotated
-                ? $"[{modeTag}] 已轮换精选 {selectedIds.Length} 项（候选池 {selection.EligiblePoolCount}，新增 {added}，移出 {removed}）{themePart}{llmNote}"
-                : $"[{modeTag}] 今日已刷新，保持 {selectedIds.Length} 项（新增 {added}，移出 {removed}）";
+                ? $"[{modeTag}] 已轮换精选 {selectedIds.Length} 项（候选池 {selection.EligiblePoolCount}，新增 {added}，移出 {removed}）{themePart}{perUserPart}{llmNote}"
+                : $"[{modeTag}] 今日已刷新，保持 {selectedIds.Length} 项（新增 {added}，移出 {removed}）{perUserPart}";
 
             _logger.Info(
                 "DailyPicks [{0}] -> {1} (id={2}): {3}",
                 rule.Name,
-                isPlaylist ? "Playlist" : "BoxSet",
+                outTypeLabel,
                 targetId,
                 statusText);
 
@@ -372,7 +492,7 @@ namespace Emby.DailyPicks.Services
             {
                 RuleId = rule.Id,
                 RuleName = rule.Name,
-                OutputType = isPlaylist ? "Playlist" : "BoxSet",
+                OutputType = outTypeLabel,
                 TargetId = targetId ?? string.Empty,
                 EligibleCount = selection.EligiblePoolCount,
                 FreshCount = selection.FreshPoolCount,
@@ -380,10 +500,11 @@ namespace Emby.DailyPicks.Services
                 AddedCount = added,
                 RemovedCount = removed,
                 Rotated = selection.Rotated,
-                Skipped = !selection.Rotated && added == 0 && removed == 0,
+                Skipped = !selection.Rotated && added == 0 && removed == 0 && perUserCount == 0,
                 UsedLlm = usedLlm,
                 Theme = theme,
                 Editorial = editorial,
+                PerUserCount = perUserCount,
                 Message = statusText,
             };
         }
@@ -520,7 +641,7 @@ namespace Emby.DailyPicks.Services
                     continue;
                 }
 
-                var uidStr = u.Id.ToString("N");
+                var uidStr = NormalizeUserId(u.Id.ToString("N"));
                 var seenForUser = new HashSet<long>();
 
                 void CollectFromQuery(bool favoritesOnly)
@@ -697,6 +818,100 @@ namespace Emby.DailyPicks.Services
                 .ToList();
         }
 
+        private static Dictionary<string, UserPickSlate> ComputePerUserSlates(
+            PickRule rule,
+            List<CandidateItem> candidates,
+            List<CandidateItem> profileContext,
+            List<UserInteraction> interactions,
+            Dictionary<string, UserPickSlate> prevUserPicks,
+            DateTime todayLocal,
+            bool forceRotate)
+        {
+            var result = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase);
+            if (candidates == null || candidates.Count == 0 || interactions == null || interactions.Count == 0)
+            {
+                return result;
+            }
+
+            // Group played items & active users
+            var playedByUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+            var activeUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var x in interactions)
+            {
+                if (x == null || string.IsNullOrWhiteSpace(x.UserId)) continue;
+                var uid = NormalizeUserId(x.UserId);
+                if (x.IsFavorite || x.Played || x.PlayCount > 0)
+                {
+                    activeUsers.Add(uid);
+                }
+
+                if (x.Played)
+                {
+                    if (!playedByUser.TryGetValue(uid, out var set))
+                    {
+                        set = new HashSet<long>();
+                        playedByUser[uid] = set;
+                    }
+
+                    set.Add(x.ItemInternalId);
+                }
+            }
+
+            var targetCount = Math.Max(1, rule.Count > 0 ? rule.Count : 30);
+            var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+            foreach (var uid in activeUsers)
+            {
+                UserPickSlate prevSlate = null;
+                if (prevUserPicks != null)
+                {
+                    prevUserPicks.TryGetValue(uid, out prevSlate);
+                }
+
+                var playedSet = playedByUser.TryGetValue(uid, out var ps) ? ps : null;
+                var unwatchedPool = (playedSet != null && playedSet.Count > 0)
+                    ? candidates.Where(c => !playedSet.Contains(c.InternalId)).ToList()
+                    : candidates;
+                var userPool = unwatchedPool.Count >= Math.Min(targetCount, 10) ? unwatchedPool : candidates;
+
+                var userRule = CloneRuleWithCount(rule, targetCount);
+                userRule.Id = $"{rule.Id}:u:{uid}";
+                userRule.SelectionMode = "SmartTaste";
+                userRule.ProfileUserId = uid;
+                userRule.ExcludePlayedForUserId = string.Empty; // Already excluded via userPool
+                userRule.UseLlm = false;
+
+                var prevHist = prevSlate != null
+                    ? new RuleHistory
+                    {
+                        LastDate = prevSlate.LastDate ?? string.Empty,
+                        TodayItemIds = prevSlate.ItemIds ?? new List<long>(),
+                        RecentKeys = prevSlate.RecentKeys ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                    }
+                    : null;
+
+                var sel = SelectionEngine.SelectDailyItems(
+                    userRule,
+                    userPool,
+                    prevHist,
+                    todayLocal,
+                    forceRotate,
+                    customSeed: null,
+                    profileContextItems: profileContext,
+                    interactions: interactions);
+
+                result[uid] = new UserPickSlate
+                {
+                    LastDate = todayStr,
+                    ItemIds = sel.Selected.Select(s => s.InternalId).ToList(),
+                    RecentKeys = sel.UpdatedHistory.RecentKeys,
+                };
+            }
+
+            return result;
+        }
+
         private static PickRule CloneRuleWithCount(PickRule src, int newCount)
         {
             return new PickRule
@@ -728,6 +943,7 @@ namespace Emby.DailyPicks.Services
                 UseLlm = src.UseLlm,
                 CuratorPrompt = src.CuratorPrompt,
                 WriteBoxSetOverview = src.WriteBoxSetOverview,
+                EnablePerUserPicks = src.EnablePerUserPicks,
                 DedupByWork = src.DedupByWork,
             };
         }

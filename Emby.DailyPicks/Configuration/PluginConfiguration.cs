@@ -50,7 +50,7 @@ namespace Emby.DailyPicks.Configuration
         public string Name { get; set; } = "每日精选";
 
         /// <summary>
-        /// "BoxSet" or "Playlist".
+        /// "BoxSet", "Playlist", or "VirtualOnly" (no Emby container created; serves /DailyPicks/UserPicks).
         /// </summary>
         public string OutputType { get; set; } = "BoxSet";
 
@@ -171,6 +171,11 @@ namespace Emby.DailyPicks.Configuration
         /// When OutputType == BoxSet and UseLlm == true, write today's LLM theme &amp; editorial blurb into BoxSet.Overview.
         /// </summary>
         public bool WriteBoxSetOverview { get; set; } = true;
+
+        /// <summary>
+        /// Compute zero-pollution per-user personalized SmartTaste picks (stored in plugin cache and served via /DailyPicks/UserPicks).
+        /// </summary>
+        public bool EnablePerUserPicks { get; set; } = false;
 
         /// <summary>
         /// Deduplicate multiple versions of the same movie/series by ProviderId or normalized title.

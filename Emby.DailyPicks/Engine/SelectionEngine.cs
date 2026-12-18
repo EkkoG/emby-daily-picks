@@ -29,6 +29,13 @@ namespace Emby.DailyPicks.Engine
         public bool IsPlayed { get; set; }
     }
 
+    public class UserPickSlate
+    {
+        public string LastDate { get; set; } = string.Empty;
+        public List<long> ItemIds { get; set; } = new List<long>();
+        public Dictionary<string, string> RecentKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
     public class RuleHistory
     {
         public string LastDate { get; set; } = string.Empty;
@@ -38,6 +45,7 @@ namespace Emby.DailyPicks.Engine
         public string LastEditorial { get; set; } = string.Empty;
         public List<long> TodayItemIds { get; set; } = new List<long>();
         public Dictionary<string, string> RecentKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, UserPickSlate> UserPicks { get; set; } = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase);
     }
 
     public class SelectionResult
@@ -598,7 +606,28 @@ namespace Emby.DailyPicks.Engine
                 RecentKeys = src.RecentKeys != null
                     ? new Dictionary<string, string>(src.RecentKeys, StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                UserPicks = CloneUserPicks(src.UserPicks),
             };
+        }
+
+        private static Dictionary<string, UserPickSlate> CloneUserPicks(Dictionary<string, UserPickSlate> src)
+        {
+            var copy = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase);
+            if (src == null) return copy;
+            foreach (var kv in src)
+            {
+                if (kv.Value == null) continue;
+                copy[kv.Key] = new UserPickSlate
+                {
+                    LastDate = kv.Value.LastDate ?? string.Empty,
+                    ItemIds = kv.Value.ItemIds != null ? new List<long>(kv.Value.ItemIds) : new List<long>(),
+                    RecentKeys = kv.Value.RecentKeys != null
+                        ? new Dictionary<string, string>(kv.Value.RecentKeys, StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                };
+            }
+
+            return copy;
         }
     }
 }
