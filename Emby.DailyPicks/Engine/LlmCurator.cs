@@ -149,8 +149,11 @@ namespace Emby.DailyPicks.Engine
             {
                 var c = recalledCandidates[i];
                 var comma = i < recalledCandidates.Count - 1 ? "," : "";
-                var ratingStr = c.CommunityRating.HasValue
-                    ? c.CommunityRating.Value.ToString("0.0", CultureInfo.InvariantCulture)
+                var displayRating = (c.IsLowVoteOutlier && c.EffectiveRating.HasValue)
+                    ? c.EffectiveRating
+                    : c.CommunityRating;
+                var ratingStr = displayRating.HasValue
+                    ? displayRating.Value.ToString("0.0", CultureInfo.InvariantCulture)
                     : "null";
                 var yearStr = c.ProductionYear.HasValue
                     ? c.ProductionYear.Value.ToString(CultureInfo.InvariantCulture)
@@ -174,6 +177,7 @@ namespace Emby.DailyPicks.Engine
                 }
 
                 if (c.EffectiveRating.HasValue && c.CommunityRating.HasValue &&
+                    !c.IsLowVoteOutlier &&
                     Math.Abs(c.EffectiveRating.Value - c.CommunityRating.Value) >= 0.25)
                 {
                     sb.Append($"\"eff_rating\":{c.EffectiveRating.Value.ToString("0.0", CultureInfo.InvariantCulture)},");
@@ -212,7 +216,7 @@ namespace Emby.DailyPicks.Engine
                 if (c.IsCultGem) signals.Add("高红心率小众神作");
                 if (c.IsDustyGem) signals.Add("吃灰高分遗珠");
                 if (c.IsPostBingeMatch) signals.Add("刚看完接档推荐");
-                if (c.IsLowVoteOutlier) signals.Add("小样本高分(参考需谨慎)");
+                if (c.IsLowVoteOutlier) signals.Add("小样本虚高分已贝叶斯校准");
                 if (signals.Count > 0)
                 {
                     sb.Append($",\"signals\":{JsonString(string.Join(";", signals))}");

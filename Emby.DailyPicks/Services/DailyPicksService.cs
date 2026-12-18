@@ -1077,11 +1077,6 @@ namespace Emby.DailyPicks.Services
         {
             if (item == null) return false;
             if (item.CriticRating.HasValue && item.CriticRating.Value > 0) return true;
-            if (!string.IsNullOrWhiteSpace(item.Overview) &&
-                item.Overview.TrimStart().StartsWith("【AI影评】", StringComparison.Ordinal))
-            {
-                return true;
-            }
 
             if (tags != null && tags.Count > 0)
             {
@@ -1089,8 +1084,8 @@ namespace Emby.DailyPicks.Services
                 {
                     if (string.IsNullOrWhiteSpace(t)) continue;
                     var lower = t.Trim().ToLowerInvariant();
-                    if (lower.Contains("top250") || lower.Contains("top 250") || lower.Contains("双源") ||
-                        lower.Contains("豆瓣") || lower.Contains("imdb") || lower.Contains("神作"))
+                    if (lower.Contains("top250") || lower.Contains("top 250") ||
+                        lower.Contains("豆瓣top") || lower.Contains("imdb top"))
                     {
                         return true;
                     }

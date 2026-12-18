@@ -1120,11 +1120,19 @@ namespace Emby.DailyPicks.Engine
                 return raw * 0.78 + critic10 * 0.22;
             }
 
+            // Exact 10.0 without VoteCount or CriticRating is almost always a 1-3 vote 5-star ceiling artifact
+            if (raw >= 9.95 && item.GlobalFavoriteUsers < 3)
+            {
+                isLowVoteOutlier = true;
+                const double virtualVotes = 5.0;
+                return (virtualVotes / (virtualVotes + m)) * raw + (m / (virtualVotes + m)) * priorMean;
+            }
+
             if (!corroborated && raw >= 9.6)
             {
-                // Unverified 9.6-10.0 without CriticRating/corroboration is almost always a tiny-sample outlier
+                // Unverified 9.6-9.94 without CriticRating/corroboration is almost always a tiny-sample outlier
                 isLowVoteOutlier = true;
-                var virtualVotes = raw >= 9.95 ? 5.0 : 18.0;
+                const double virtualVotes = 18.0;
                 return (virtualVotes / (virtualVotes + m)) * raw + (m / (virtualVotes + m)) * priorMean;
             }
 

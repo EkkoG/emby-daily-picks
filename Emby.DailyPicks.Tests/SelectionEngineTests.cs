@@ -632,6 +632,26 @@ namespace Emby.DailyPicks.Tests
             Assert.Contains(topRes.Selected, x => x.InternalId == 4);
             Assert.DoesNotContain(topRes.Selected, x => x.InternalId == 1);
             Assert.DoesNotContain(topRes.Selected, x => x.InternalId == 3);
+
+            // 5. Exact 10.0 without VoteCount/CriticRating STILL shrinks even if HasReviewCorroboration=true,
+            //    and LlmCurator displays the calibrated effective rating instead of raw 10.0!
+            var tenWithFlag = new CandidateItem
+            {
+                InternalId = 5,
+                Name = "Inflated 10.0",
+                CommunityRating = 10.0,
+                HasReviewCorroboration = true,
+                DedupKey = "b5",
+            };
+            var effTen = SmartRecommender.ComputeBayesianRating(tenWithFlag, poolMean, out var tenOutlier);
+            tenWithFlag.EffectiveRating = effTen;
+            tenWithFlag.IsLowVoteOutlier = tenOutlier;
+            Assert.True(tenOutlier);
+            Assert.True(effTen < 8.0, $"Expected 10.0 ceiling artifact to shrink < 8.0, got {effTen:F2}");
+
+            var llmPrompt = LlmCurator.BuildUserPrompt(rule, new List<CandidateItem> { tenWithFlag }, null, new DateTime(2026, 12, 19), 1);
+            Assert.DoesNotContain("\"rating\":10.0", llmPrompt);
+            Assert.Contains("小样本虚高分已贝叶斯校准", llmPrompt);
         }
     }
 }
