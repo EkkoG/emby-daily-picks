@@ -154,18 +154,86 @@ namespace Emby.DailyPicks.Services
             bool forceRotate,
             CancellationToken cancellationToken)
         {
-            var candidates = LoadCandidatesForRule(rule);
             historyDoc.Rules.TryGetValue(ruleKey, out var prevHistory);
+            var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var isPlaylist = string.Equals(rule.OutputType, "Playlist", StringComparison.OrdinalIgnoreCase);
+
+            // Fast-path: if already refreshed today and not forceRotate, verify cached IDs directly without full library scan
+            if (!forceRotate &&
+                prevHistory != null &&
+                string.Equals(prevHistory.LastDate, todayStr, StringComparison.Ordinal) &&
+                prevHistory.TodayItemIds != null &&
+                prevHistory.TodayItemIds.Count > 0)
+            {
+                var aliveIds = prevHistory.TodayItemIds
+                    .Where(id => _libraryManager.GetItemById(id) != null)
+                    .ToArray();
+
+                var targetCount = Math.Max(1, rule.Count > 0 ? rule.Count : 30);
+                if (aliveIds.Length >= Math.Min(targetCount, Math.Max(1, prevHistory.TodayItemIds.Count / 2)))
+                {
+                    string fastTargetId;
+                    int fastAdded;
+                    int fastRemoved;
+                    if (isPlaylist)
+                    {
+                        (fastTargetId, fastAdded, fastRemoved) = await SyncPlaylistAsync(rule, aliveIds, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        (fastTargetId, fastAdded, fastRemoved) = await SyncBoxSetAsync(rule, aliveIds).ConfigureAwait(false);
+                    }
+
+                    prevHistory.LastTargetId = fastTargetId ?? string.Empty;
+                    historyDoc.Rules[ruleKey] = prevHistory;
+
+                    var fastText = $"今日已刷新，保持 {aliveIds.Length} 项（新增 {fastAdded}，移出 {fastRemoved}）";
+                    _logger.Info(
+                        "DailyPicks [{0}] -> {1} (id={2}): {3}",
+                        rule.Name,
+                        isPlaylist ? "Playlist" : "BoxSet",
+                        fastTargetId,
+                        fastText);
+
+                    return new RuleSyncResult
+                    {
+                        RuleId = rule.Id,
+                        RuleName = rule.Name,
+                        OutputType = isPlaylist ? "Playlist" : "BoxSet",
+                        TargetId = fastTargetId ?? string.Empty,
+                        EligibleCount = aliveIds.Length,
+                        FreshCount = aliveIds.Length,
+                        SelectedCount = aliveIds.Length,
+                        AddedCount = fastAdded,
+                        RemovedCount = fastRemoved,
+                        Rotated = false,
+                        Skipped = fastAdded == 0 && fastRemoved == 0,
+                        Message = fastText,
+                    };
+                }
+            }
+
+            var isSmart = string.Equals(rule.SelectionMode, "SmartTaste", StringComparison.OrdinalIgnoreCase);
+            var candidates = LoadCandidatesForRule(rule);
+
+            List<UserInteraction> interactions = null;
+            List<CandidateItem> profileContext = null;
+            if (isSmart)
+            {
+                (interactions, profileContext) = LoadSmartInteractions(rule, candidates);
+            }
 
             var selection = SelectionEngine.SelectDailyItems(
                 rule,
                 candidates,
                 prevHistory,
                 todayLocal,
-                forceRotate);
+                forceRotate,
+                customSeed: null,
+                profileContextItems: profileContext,
+                interactions: interactions);
 
             var selectedIds = selection.Selected.Select(x => x.InternalId).ToArray();
-            var isPlaylist = string.Equals(rule.OutputType, "Playlist", StringComparison.OrdinalIgnoreCase);
 
             string targetId;
             int added;
@@ -183,9 +251,10 @@ namespace Emby.DailyPicks.Services
             selection.UpdatedHistory.LastTargetId = targetId ?? string.Empty;
             historyDoc.Rules[ruleKey] = selection.UpdatedHistory;
 
+            var modeTag = isSmart ? "SmartTaste" : (rule.SelectionMode ?? "Balanced");
             var statusText = selection.Rotated
-                ? $"已轮换精选 {selectedIds.Length} 项（候选池 {selection.EligiblePoolCount}，新增 {added}，移出 {removed}）"
-                : $"今日已刷新，保持 {selectedIds.Length} 项（新增 {added}，移出 {removed}）";
+                ? $"[{modeTag}] 已轮换精选 {selectedIds.Length} 项（候选池 {selection.EligiblePoolCount}，新增 {added}，移出 {removed}）"
+                : $"[{modeTag}] 今日已刷新，保持 {selectedIds.Length} 项（新增 {added}，移出 {removed}）";
 
             _logger.Info(
                 "DailyPicks [{0}] -> {1} (id={2}): {3}",
@@ -211,29 +280,34 @@ namespace Emby.DailyPicks.Services
             };
         }
 
-        private List<CandidateItem> LoadCandidatesForRule(PickRule rule)
+        private string[] GetIncludeTypesForRule(PickRule rule)
         {
-            var includeTypes = new List<string>();
             if (string.Equals(rule.MediaTypes, "Series", StringComparison.OrdinalIgnoreCase))
             {
-                includeTypes.Add("Series");
-            }
-            else if (string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase))
-            {
-                includeTypes.Add("Movie");
-                includeTypes.Add("Series");
-            }
-            else
-            {
-                includeTypes.Add("Movie");
+                return new[] { "Series" };
             }
 
+            if (string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase))
+            {
+                return new[] { "Movie", "Series" };
+            }
+
+            return new[] { "Movie" };
+        }
+
+        private List<CandidateItem> LoadCandidatesForRule(PickRule rule)
+        {
             var query = new InternalItemsQuery
             {
-                IncludeItemTypes = includeTypes.ToArray(),
+                IncludeItemTypes = GetIncludeTypesForRule(rule),
                 Recursive = true,
                 IsVirtualItem = false,
             };
+
+            if (rule.MinRating > 0)
+            {
+                query.MinCommunityRating = rule.MinRating;
+            }
 
             var parentIds = ParseLibraryIds(rule.LibraryIds);
             if (parentIds.Length > 0)
@@ -242,6 +316,11 @@ namespace Emby.DailyPicks.Services
             }
 
             var items = _libraryManager.GetItemList(query) ?? Array.Empty<BaseItem>();
+
+            var includeGenres = SelectionEngine.ParseCsvSet(rule.IncludeGenres);
+            var excludeGenres = SelectionEngine.ParseCsvSet(rule.ExcludeGenres);
+            var includeTags = SelectionEngine.ParseCsvSet(rule.IncludeTags);
+            var excludeTags = SelectionEngine.ParseCsvSet(rule.ExcludeTags);
 
             User playedUser = null;
             if (!string.IsNullOrWhiteSpace(rule.ExcludePlayedForUserId))
@@ -257,63 +336,237 @@ namespace Emby.DailyPicks.Services
                     continue;
                 }
 
+                // Pre-filter cheap metadata fields BEFORE loading People / UserData
+                if (rule.MinYear > 0 && (!item.ProductionYear.HasValue || item.ProductionYear.Value < rule.MinYear))
+                {
+                    continue;
+                }
+
+                if (rule.MaxYear > 0 && (!item.ProductionYear.HasValue || item.ProductionYear.Value > rule.MaxYear))
+                {
+                    continue;
+                }
+
+                var genres = item.Genres != null
+                    ? item.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).ToList()
+                    : new List<string>();
+                if (includeGenres.Count > 0 && !genres.Any(g => includeGenres.Contains(g)))
+                {
+                    continue;
+                }
+
+                if (excludeGenres.Count > 0 && genres.Any(g => excludeGenres.Contains(g)))
+                {
+                    continue;
+                }
+
+                var tags = item.Tags != null
+                    ? item.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).ToList()
+                    : new List<string>();
+                if (includeTags.Count > 0 && !tags.Any(t => includeTags.Contains(t)))
+                {
+                    continue;
+                }
+
+                if (excludeTags.Count > 0 && tags.Any(t => excludeTags.Contains(t)))
+                {
+                    continue;
+                }
+
                 var isPlayed = false;
                 if (playedUser != null)
                 {
                     var ud = _userDataManager.GetUserData(playedUser, item);
                     isPlayed = ud != null && ud.Played;
+                    if (isPlayed)
+                    {
+                        continue;
+                    }
                 }
 
-                var leadPerson = ExtractLeadPerson(item);
-                var dedupKey = BuildDedupKey(item);
-
-                candidates.Add(new CandidateItem
-                {
-                    InternalId = item.InternalId,
-                    Name = item.Name ?? string.Empty,
-                    MediaType = item.GetType().Name,
-                    CommunityRating = item.CommunityRating.HasValue ? (double?)item.CommunityRating.Value : null,
-                    ProductionYear = item.ProductionYear,
-                    Genres = item.Genres != null ? item.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).ToList() : new List<string>(),
-                    Tags = item.Tags != null ? item.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).ToList() : new List<string>(),
-                    LeadPerson = leadPerson,
-                    DedupKey = dedupKey,
-                    OverviewLength = item.Overview?.Length ?? 0,
-                    IsPlayed = isPlayed,
-                });
+                candidates.Add(BuildCandidateItem(item, genres, tags, isPlayed));
             }
 
             return candidates;
         }
 
-        private string ExtractLeadPerson(BaseItem item)
+        private (List<UserInteraction> Interactions, List<CandidateItem> ProfileContext) LoadSmartInteractions(
+            PickRule rule,
+            List<CandidateItem> eligibleCandidates)
         {
+            var interactions = new List<UserInteraction>();
+            var contextById = new Dictionary<long, CandidateItem>(eligibleCandidates.Count);
+            foreach (var c in eligibleCandidates)
+            {
+                contextById[c.InternalId] = c;
+            }
+
+            var users = _userManager.GetUserList(new UserQuery()) ?? Array.Empty<User>();
+            var includeTypes = GetIncludeTypesForRule(rule);
+            var parentIds = ParseLibraryIds(rule.LibraryIds);
+
+            foreach (var u in users)
+            {
+                if (u == null)
+                {
+                    continue;
+                }
+
+                var uidStr = u.Id.ToString("N");
+                var seenForUser = new HashSet<long>();
+
+                void CollectFromQuery(bool favoritesOnly)
+                {
+                    var q = new InternalItemsQuery
+                    {
+                        User = u,
+                        IncludeItemTypes = includeTypes,
+                        Recursive = true,
+                        IsVirtualItem = false,
+                    };
+                    if (favoritesOnly)
+                    {
+                        q.IsFavorite = true;
+                    }
+                    else
+                    {
+                        q.IsPlayed = true;
+                    }
+
+                    if (parentIds.Length > 0)
+                    {
+                        q.AncestorIds = parentIds;
+                    }
+
+                    var matched = _libraryManager.GetItemList(q) ?? Array.Empty<BaseItem>();
+                    foreach (var it in matched)
+                    {
+                        if (it == null || it.InternalId <= 0 || !seenForUser.Add(it.InternalId))
+                        {
+                            continue;
+                        }
+
+                        var ud = _userDataManager.GetUserData(u, it);
+                        if (ud == null || (!ud.IsFavorite && !ud.Played && ud.PlayCount <= 0))
+                        {
+                            continue;
+                        }
+
+                        interactions.Add(new UserInteraction
+                        {
+                            UserId = uidStr,
+                            ItemInternalId = it.InternalId,
+                            IsFavorite = ud.IsFavorite,
+                            Played = ud.Played,
+                            PlayCount = ud.PlayCount,
+                            LastPlayedDateUtc = ud.LastPlayedDate?.UtcDateTime,
+                        });
+
+                        if (!contextById.ContainsKey(it.InternalId))
+                        {
+                            var genres = it.Genres != null
+                                ? it.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).ToList()
+                                : new List<string>();
+                            var tags = it.Tags != null
+                                ? it.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).ToList()
+                                : new List<string>();
+                            contextById[it.InternalId] = BuildCandidateItem(it, genres, tags, ud.Played);
+                        }
+                    }
+                }
+
+                CollectFromQuery(favoritesOnly: true);
+                CollectFromQuery(favoritesOnly: false);
+            }
+
+            return (interactions, contextById.Values.ToList());
+        }
+
+        private CandidateItem BuildCandidateItem(BaseItem item, List<string> genres, List<string> tags, bool isPlayed)
+        {
+            var people = ExtractKeyPeople(item);
+            var studios = item.Studios != null
+                ? item.Studios.Where(s => !string.IsNullOrWhiteSpace(s)).Take(2).ToList()
+                : new List<string>();
+
+            return new CandidateItem
+            {
+                InternalId = item.InternalId,
+                Name = item.Name ?? string.Empty,
+                MediaType = item.GetType().Name,
+                CommunityRating = item.CommunityRating.HasValue ? (double?)item.CommunityRating.Value : null,
+                CriticRating = item.CriticRating.HasValue ? (double?)item.CriticRating.Value : null,
+                ProductionYear = item.ProductionYear,
+                DateCreatedUtc = item.DateCreated != default ? (DateTime?)item.DateCreated.UtcDateTime : null,
+                Genres = genres,
+                Tags = tags,
+                Studios = studios,
+                People = people,
+                LeadPerson = people.Count > 0 ? people[0] : string.Empty,
+                DedupKey = BuildDedupKey(item),
+                OverviewLength = item.Overview?.Length ?? 0,
+                IsPlayed = isPlayed,
+            };
+        }
+
+        private List<string> ExtractKeyPeople(BaseItem item)
+        {
+            var result = new List<string>();
             try
             {
                 var people = _libraryManager.GetItemPeople(item);
                 if (people == null || people.Count == 0)
                 {
-                    return string.Empty;
+                    return result;
                 }
 
-                // Prefer first Actor; fallback to Director/Creator for documentaries/series without actors
-                var actor = people.FirstOrDefault(p =>
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                // Top 4 actors first (first actor becomes LeadPerson)
+                foreach (var p in people)
+                {
+                    if (p == null || string.IsNullOrWhiteSpace(p.Name) || p.Type != PersonType.Actor)
+                    {
+                        continue;
+                    }
+
+                    var name = p.Name.Trim();
+                    if (seen.Add(name))
+                    {
+                        result.Add(name);
+                        if (result.Count >= 4)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                // Also add primary Director for rich taste-profile / MMR feature vector
+                var director = people.FirstOrDefault(p =>
                     p != null &&
                     !string.IsNullOrWhiteSpace(p.Name) &&
-                    p.Type == PersonType.Actor);
-
-                if (actor != null)
+                    p.Type == PersonType.Director);
+                if (director != null && seen.Add(director.Name.Trim()))
                 {
-                    return actor.Name.Trim();
+                    result.Add(director.Name.Trim());
                 }
 
-                var any = people.FirstOrDefault(p => p != null && !string.IsNullOrWhiteSpace(p.Name));
-                return any?.Name?.Trim() ?? string.Empty;
+                // Fallback for documentaries/series without actors or directors
+                if (result.Count == 0)
+                {
+                    var any = people.FirstOrDefault(p => p != null && !string.IsNullOrWhiteSpace(p.Name));
+                    if (any != null)
+                    {
+                        result.Add(any.Name.Trim());
+                    }
+                }
             }
             catch
             {
-                return string.Empty;
+                // Ignore transient metadata read errors
             }
+
+            return result;
         }
 
         private static string BuildDedupKey(BaseItem item)

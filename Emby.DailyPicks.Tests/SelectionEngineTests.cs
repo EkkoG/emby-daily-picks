@@ -159,5 +159,104 @@ namespace Emby.DailyPicks.Tests
             Assert.DoesNotContain(res.Selected, x => x.InternalId == 1);
             Assert.Equal(1, res.Selected.Count(x => x.LeadPerson == "Leo")); // Max 1 Leo movie
         }
+
+        [Fact]
+        public void SmartTaste_Enforces_Exact_Movie_Series_Ratio_And_MMR_Diversity()
+        {
+            var catalog = BuildSampleCatalog();
+            var rule = new PickRule
+            {
+                Id = "st1",
+                Name = "今日推荐",
+                MediaTypes = "Both",
+                MinRating = 7.5,
+                Count = 20,
+                CooldownDays = 20,
+                MaxPerLeadPerson = 1,
+                SelectionMode = "SmartTaste",
+                MovieRatioPercent = 50,
+                DiversityStrength = 0.40,
+                ExplorationPercent = 25,
+                DedupByWork = true,
+            };
+
+            var res = SelectionEngine.SelectDailyItems(
+                rule,
+                catalog,
+                null,
+                new DateTime(2026, 12, 18),
+                forceRotate: false,
+                customSeed: 1001);
+
+            Assert.Equal(20, res.Selected.Count);
+            Assert.Equal(10, res.Selected.Count(x => x.MediaType == "Movie"));
+            Assert.Equal(10, res.Selected.Count(x => x.MediaType == "Series"));
+            // Diversity: should cover multiple distinct genres
+            var uniqueGenres = res.Selected.SelectMany(x => x.Genres).Distinct().Count();
+            Assert.True(uniqueGenres >= 3, $"Expected >=3 genres, got {uniqueGenres}");
+        }
+
+        [Fact]
+        public void SmartTaste_Learns_User_Taste_And_MultiUser_Collaborative_Filtering()
+        {
+            var today = new DateTime(2026, 12, 18);
+            var items = new List<CandidateItem>
+            {
+                // User's watched/favorited Sci-Fi Nolan seed
+                new CandidateItem { InternalId = 1, Name = "Inception", MediaType = "Movie", CommunityRating = 8.8, ProductionYear = 2010, Genres = new List<string> { "科幻", "悬疑" }, People = new List<string> { "DiCaprio", "Nolan" }, Studios = new List<string> { "Warner" }, LeadPerson = "DiCaprio", DedupKey = "m1", IsPlayed = true },
+                // Unwatched strong TF-IDF taste match (same director + sci-fi)
+                new CandidateItem { InternalId = 2, Name = "Interstellar", MediaType = "Movie", CommunityRating = 8.6, ProductionYear = 2014, Genres = new List<string> { "科幻", "悬疑" }, People = new List<string> { "McConaughey", "Nolan" }, Studios = new List<string> { "Warner" }, LeadPerson = "McConaughey", DedupKey = "m2" },
+                // Unwatched CF match: zero genre/director overlap with Inception, but co-favorited by 3 peer users!
+                new CandidateItem { InternalId = 3, Name = "Parasite", MediaType = "Movie", CommunityRating = 8.5, ProductionYear = 2019, Genres = new List<string> { "惊悚", "黑色幽默" }, People = new List<string> { "Song Kang-ho", "Bong" }, Studios = new List<string> { "CJ" }, LeadPerson = "Song Kang-ho", DedupKey = "m3" },
+                // Unrelated filler items with identical ratings
+                new CandidateItem { InternalId = 4, Name = "Generic Comedy 1", MediaType = "Movie", CommunityRating = 8.5, ProductionYear = 2005, Genres = new List<string> { "爱情" }, People = new List<string> { "CastA" }, Studios = new List<string> { "StudioA" }, LeadPerson = "CastA", DedupKey = "m4" },
+                new CandidateItem { InternalId = 5, Name = "Generic Comedy 2", MediaType = "Movie", CommunityRating = 8.5, ProductionYear = 2006, Genres = new List<string> { "家庭" }, People = new List<string> { "CastB" }, Studios = new List<string> { "StudioB" }, LeadPerson = "CastB", DedupKey = "m5" },
+                new CandidateItem { InternalId = 6, Name = "Generic Comedy 3", MediaType = "Movie", CommunityRating = 8.5, ProductionYear = 2007, Genres = new List<string> { "歌舞" }, People = new List<string> { "CastC" }, Studios = new List<string> { "StudioC" }, LeadPerson = "CastC", DedupKey = "m6" },
+            };
+
+            var interactions = new List<UserInteraction>
+            {
+                // Target user u1 loves Inception
+                new UserInteraction { UserId = "u1", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 2, LastPlayedDateUtc = today.AddDays(-3) },
+                // Peer users u2, u3, u4 all loved BOTH Inception (1) and Parasite (3)
+                new UserInteraction { UserId = "u2", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 1 },
+                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1 },
+                new UserInteraction { UserId = "u3", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 1 },
+                new UserInteraction { UserId = "u3", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 2 },
+                new UserInteraction { UserId = "u4", ItemInternalId = 1, Played = true, PlayCount = 1 },
+                new UserInteraction { UserId = "u4", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1 },
+            };
+
+            var rule = new PickRule
+            {
+                Id = "st2",
+                Name = "Personal Smart",
+                MediaTypes = "Movie",
+                MinRating = 8.0,
+                Count = 2,
+                CooldownDays = 0,
+                MaxPerLeadPerson = 1,
+                SelectionMode = "SmartTaste",
+                ProfileUserId = "u1",
+                ExcludePlayedForUserId = "u1",
+                DiversityStrength = 0.30,
+                ExplorationPercent = 0, // Pure Exploit + Freshness to test Taste + CF directly
+                DedupByWork = true,
+            };
+
+            var res = SelectionEngine.SelectDailyItems(
+                rule,
+                items,
+                null,
+                today,
+                forceRotate: false,
+                customSeed: 7,
+                profileContextItems: items,
+                interactions: interactions);
+
+            Assert.Equal(2, res.Selected.Count);
+            Assert.Contains(res.Selected, x => x.InternalId == 2); // Interstellar via TF-IDF taste
+            Assert.Contains(res.Selected, x => x.InternalId == 3); // Parasite via multi-user CF!
+        }
     }
 }

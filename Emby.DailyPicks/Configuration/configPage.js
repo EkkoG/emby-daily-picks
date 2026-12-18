@@ -60,9 +60,11 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             var users = serverStatus.Users || [];
             var exclSel = view.querySelector('#fExcludePlayedUser');
             var plSel = view.querySelector('#fPlaylistUser');
+            var profSel = view.querySelector('#fProfileUser');
 
             exclSel.innerHTML = '<option value="">不按观看状态过滤（多用户共享推荐）</option>';
             plSel.innerHTML = '<option value="">自动使用默认管理员</option>';
+            profSel.innerHTML = '<option value="">全站多用户聚合画像 + 协同过滤（推荐）</option>';
 
             users.forEach(function (u) {
                 var o1 = document.createElement('option');
@@ -74,6 +76,11 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 o2.value = u.Id;
                 o2.textContent = u.Name;
                 plSel.appendChild(o2);
+
+                var o3 = document.createElement('option');
+                o3.value = u.Id;
+                o3.textContent = '仅学习用户「' + u.Name + '」的个人口味';
+                profSel.appendChild(o3);
             });
         }
 
@@ -122,7 +129,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     ? ('上次刷新: ' + st.LastDate + '（当前 ' + st.CurrentCount + ' 项 / 冷却记录 ' + st.CooldownTrackedCount + ' 项）')
                     : '尚未执行过刷新';
                 var filters = [];
+                filters.push('算法:' + (r.SelectionMode || 'SmartTaste'));
                 if (Number(r.MinRating) > 0) filters.push('评分≥' + r.MinRating);
+                if (r.MediaTypes === 'Both' && Number(r.MovieRatioPercent) > 0) filters.push('电影' + r.MovieRatioPercent + '%');
                 if (Number(r.MinYear) > 0 || Number(r.MaxYear) > 0) filters.push('年份 ' + (r.MinYear || '') + '~' + (r.MaxYear || ''));
                 if (r.BoostTags) filters.push('加权: ' + r.BoostTags);
 
@@ -184,15 +193,21 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             wrap.style.display = outType === 'Playlist' ? '' : 'none';
         }
 
+        function toggleSmartOptionsVisibility() {
+            var box = view.querySelector('#fSmartOptionsBox');
+            var mode = view.querySelector('#fSelectionMode').value;
+            box.style.display = mode === 'SmartTaste' ? '' : 'none';
+        }
+
         function openEditor(index, presetRule) {
             editingIndex = index;
             var r = presetRule || (index >= 0 ? currentConfig.Rules[index] : {
                 Id: genId(),
                 Enabled: true,
-                Name: '每日精选',
+                Name: '今日推荐',
                 OutputType: 'BoxSet',
                 PlaylistUserId: '',
-                MediaTypes: 'Movie',
+                MediaTypes: 'Both',
                 LibraryIds: '',
                 MinRating: 7.5,
                 MinYear: 0,
@@ -204,9 +219,13 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 BoostTags: '',
                 ExcludePlayedForUserId: '',
                 Count: 30,
-                CooldownDays: 30,
+                CooldownDays: 20,
                 MaxPerLeadPerson: 1,
-                SelectionMode: 'Balanced',
+                SelectionMode: 'SmartTaste',
+                ProfileUserId: '',
+                MovieRatioPercent: 50,
+                DiversityStrength: 0.35,
+                ExplorationPercent: 25,
                 DedupByWork: true
             });
 
@@ -214,7 +233,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fName').value = r.Name || '';
             view.querySelector('#fOutputType').value = r.OutputType || 'BoxSet';
             view.querySelector('#fMediaTypes').value = r.MediaTypes || 'Movie';
-            view.querySelector('#fSelectionMode').value = r.SelectionMode || 'Balanced';
+            view.querySelector('#fSelectionMode').value = r.SelectionMode || 'SmartTaste';
             view.querySelector('#fCount').value = r.Count != null ? r.Count : 30;
             view.querySelector('#fCooldownDays').value = r.CooldownDays != null ? r.CooldownDays : 30;
             view.querySelector('#fMinRating').value = r.MinRating != null ? r.MinRating : 0;
@@ -228,11 +247,16 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fBoostTags').value = r.BoostTags || '';
             view.querySelector('#fExcludePlayedUser').value = r.ExcludePlayedForUserId || '';
             view.querySelector('#fPlaylistUser').value = r.PlaylistUserId || '';
+            view.querySelector('#fProfileUser').value = r.ProfileUserId || '';
+            view.querySelector('#fMovieRatio').value = r.MovieRatioPercent != null ? r.MovieRatioPercent : 50;
+            view.querySelector('#fDiversity').value = r.DiversityStrength != null ? r.DiversityStrength : 0.35;
+            view.querySelector('#fExplorePct').value = r.ExplorationPercent != null ? r.ExplorationPercent : 25;
             view.querySelector('#fEnabled').checked = r.Enabled !== false;
             view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
 
             renderLibraryCheckboxes(r.LibraryIds || '');
             togglePlaylistUserVisibility();
+            toggleSmartOptionsVisibility();
 
             var card = view.querySelector('#dpEditorCard');
             card.style.display = 'block';
@@ -280,7 +304,11 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 Count: Math.max(1, parseInt(view.querySelector('#fCount').value, 10) || 30),
                 CooldownDays: Math.max(0, parseInt(view.querySelector('#fCooldownDays').value, 10) || 0),
                 MaxPerLeadPerson: Math.max(0, parseInt(view.querySelector('#fMaxPerLead').value, 10) || 0),
-                SelectionMode: view.querySelector('#fSelectionMode').value || 'Balanced',
+                SelectionMode: view.querySelector('#fSelectionMode').value || 'SmartTaste',
+                ProfileUserId: view.querySelector('#fProfileUser').value || '',
+                MovieRatioPercent: Math.max(0, Math.min(100, parseInt(view.querySelector('#fMovieRatio').value, 10) || 0)),
+                DiversityStrength: Math.max(0, Math.min(0.8, parseFloat(view.querySelector('#fDiversity').value) || 0)),
+                ExplorationPercent: Math.max(0, Math.min(60, parseInt(view.querySelector('#fExplorePct').value, 10) || 0)),
                 DedupByWork: !!view.querySelector('#fDedupByWork').checked
             };
         }
@@ -352,6 +380,37 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         }
 
         view.querySelector('#fOutputType').addEventListener('change', togglePlaylistUserVisibility);
+        view.querySelector('#fSelectionMode').addEventListener('change', toggleSmartOptionsVisibility);
+
+        view.querySelector('#btnAddMixedPreset').addEventListener('click', function () {
+            openEditor(-1, {
+                Id: genId(),
+                Enabled: true,
+                Name: '今日推荐',
+                OutputType: 'BoxSet',
+                PlaylistUserId: '',
+                MediaTypes: 'Both',
+                LibraryIds: '',
+                MinRating: 7.5,
+                MinYear: 0,
+                MaxYear: 0,
+                IncludeGenres: '',
+                ExcludeGenres: '',
+                IncludeTags: '',
+                ExcludeTags: '',
+                BoostTags: '',
+                ExcludePlayedForUserId: '',
+                Count: 30,
+                CooldownDays: 20,
+                MaxPerLeadPerson: 1,
+                SelectionMode: 'SmartTaste',
+                ProfileUserId: '',
+                MovieRatioPercent: 50,
+                DiversityStrength: 0.35,
+                ExplorationPercent: 25,
+                DedupByWork: true
+            });
+        });
 
         view.querySelector('#btnAddMoviePreset').addEventListener('click', function () {
             openEditor(-1, {
@@ -374,7 +433,11 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 Count: 30,
                 CooldownDays: 30,
                 MaxPerLeadPerson: 1,
-                SelectionMode: 'Balanced',
+                SelectionMode: 'SmartTaste',
+                ProfileUserId: '',
+                MovieRatioPercent: 50,
+                DiversityStrength: 0.35,
+                ExplorationPercent: 25,
                 DedupByWork: true
             });
         });
@@ -400,7 +463,11 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 Count: 20,
                 CooldownDays: 30,
                 MaxPerLeadPerson: 2,
-                SelectionMode: 'Balanced',
+                SelectionMode: 'SmartTaste',
+                ProfileUserId: '',
+                MovieRatioPercent: 50,
+                DiversityStrength: 0.35,
+                ExplorationPercent: 25,
                 DedupByWork: true
             });
         });

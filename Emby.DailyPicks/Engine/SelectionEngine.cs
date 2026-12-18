@@ -14,12 +14,17 @@ namespace Emby.DailyPicks.Engine
         public string Name { get; set; } = string.Empty;
         public string MediaType { get; set; } = "Movie"; // "Movie" or "Series"
         public double? CommunityRating { get; set; }
+        public double? CriticRating { get; set; }
         public int? ProductionYear { get; set; }
+        public DateTime? DateCreatedUtc { get; set; }
         public List<string> Genres { get; set; } = new List<string>();
         public List<string> Tags { get; set; } = new List<string>();
+        public List<string> Studios { get; set; } = new List<string>();
+        public List<string> People { get; set; } = new List<string>();
         public string LeadPerson { get; set; } = string.Empty;
         public string DedupKey { get; set; } = string.Empty;
         public int OverviewLength { get; set; }
+        public int GlobalPlayUsers { get; set; }
         public bool IsPlayed { get; set; }
     }
 
@@ -71,7 +76,9 @@ namespace Emby.DailyPicks.Engine
             RuleHistory existingHistory,
             DateTime todayLocal,
             bool forceRotate,
-            int? customSeed = null)
+            int? customSeed = null,
+            IReadOnlyList<CandidateItem> profileContextItems = null,
+            IReadOnlyList<UserInteraction> interactions = null)
         {
             if (rule == null)
             {
@@ -242,9 +249,22 @@ namespace Emby.DailyPicks.Engine
             var rng = new Random(seed);
 
             // 6. Select items according to SelectionMode
-            var mode = (rule.SelectionMode ?? "Balanced").Trim();
+            var mode = (rule.SelectionMode ?? "SmartTaste").Trim();
             List<CandidateItem> picked;
-            if (string.Equals(mode, "Random", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(mode, "SmartTaste", StringComparison.OrdinalIgnoreCase))
+            {
+                picked = SmartRecommender.SelectSmartTaste(
+                    rule,
+                    activePool,
+                    profileContextItems ?? candidates,
+                    interactions,
+                    boostTags,
+                    targetCount,
+                    maxPerLead,
+                    todayLocal.ToUniversalTime(),
+                    rng);
+            }
+            else if (string.Equals(mode, "Random", StringComparison.OrdinalIgnoreCase))
             {
                 picked = PickUniformRandom(activePool, targetCount, maxPerLead, rng);
             }

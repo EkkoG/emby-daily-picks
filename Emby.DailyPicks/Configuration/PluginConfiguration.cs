@@ -102,9 +102,31 @@ namespace Emby.DailyPicks.Configuration
         public int MaxPerLeadPerson { get; set; } = 1;
 
         /// <summary>
-        /// "Balanced", "Random", or "TopRated".
+        /// "SmartTaste", "Balanced", "Random", or "TopRated".
         /// </summary>
-        public string SelectionMode { get; set; } = "Balanced";
+        public string SelectionMode { get; set; } = "SmartTaste";
+
+        /// <summary>
+        /// Optional Emby User ID whose personal watch/favorite history drives SmartTaste profile.
+        /// Empty = aggregate collective taste across all users on the server.
+        /// </summary>
+        public string ProfileUserId { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Target percentage of Movies (0-100) when MediaTypes == "Both".
+        /// 50 = balanced 50% Movies / 50% Series; 0 = natural pool ratio.
+        /// </summary>
+        public int MovieRatioPercent { get; set; } = 50;
+
+        /// <summary>
+        /// MMR diversity weight (1 - lambda), range 0.0 to 0.8. Higher = more diverse genres/cast/studios/decades.
+        /// </summary>
+        public double DiversityStrength { get; set; } = 0.35;
+
+        /// <summary>
+        /// Percentage of slots (0-60) reserved for high-rated low-play / novel hidden gem exploration.
+        /// </summary>
+        public int ExplorationPercent { get; set; } = 25;
 
         /// <summary>
         /// Deduplicate multiple versions of the same movie/series by ProviderId or normalized title.
