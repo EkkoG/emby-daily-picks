@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Daily Picks 每日精选</title>
+</head>
+<body>
+<div id="DailyPicksConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-controller="__plugin/DailyPicksConfigPageJs">
+    <style>
+        .dp-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+        .dp-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+        .dp-card { background: rgba(128,128,128,0.10); border: 1px solid rgba(128,128,128,0.22); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+        .dp-rule-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid rgba(128,128,128,0.2); border-radius: 8px; margin-bottom: 10px; background: rgba(128,128,128,0.06); }
+        .dp-rule-row.dp-disabled { opacity: 0.6; }
+        .dp-rule-title { font-size: 1.08em; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .dp-rule-meta { font-size: 0.88em; opacity: 0.82; margin-top: 4px; line-height: 1.5; }
+        .dp-badge { display: inline-block; font-size: 0.78em; padding: 2px 8px; border-radius: 10px; background: rgba(82,181,75,0.2); color: #67d65e; }
+        .dp-badge.dp-badge-muted { background: rgba(128,128,128,0.22); color: inherit; }
+        .dp-badge.dp-badge-blue { background: rgba(59,130,246,0.22); color: #60a5fa; }
+        .dp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+        .dp-libs { display: flex; flex-wrap: wrap; gap: 10px 18px; padding: 8px 10px; border-radius: 6px; background: rgba(128,128,128,0.08); }
+        .dp-banner { display: none; padding: 12px 14px; border-radius: 8px; margin-bottom: 14px; background: rgba(82,181,75,0.16); border: 1px solid rgba(82,181,75,0.35); white-space: pre-line; font-size: 0.92em; line-height: 1.5; }
+        .dp-editor { display: none; border-color: rgba(82,181,75,0.45); }
+        .dp-editor-title { font-size: 1.1em; font-weight: 600; margin-bottom: 12px; }
+        .dp-muted { font-size: 0.86em; opacity: 0.76; }
+    </style>
+
+    <div data-role="content">
+        <div class="content-primary">
+            <div class="dp-header">
+                <div>
+                    <h2 style="margin: 0 0 4px 0;">Daily Picks 每日精选</h2>
+                    <div class="dp-muted">通用多规则精选引擎：支持电影、剧集与混合库，每日自动轮换并写入 Emby 合集 (BoxSet) 或播放列表 (Playlist)。</div>
+                </div>
+                <div class="dp-actions">
+                    <button is="emby-button" type="button" class="raised" id="btnAddMoviePreset">+ 每日电影精选</button>
+                    <button is="emby-button" type="button" class="raised" id="btnAddSeriesPreset">+ 每日剧集精选</button>
+                    <button is="emby-button" type="button" class="raised" id="btnAddCustomRule">+ 自定义规则</button>
+                </div>
+            </div>
+
+            <div id="dpResultBanner" class="dp-banner"></div>
+
+            <div class="dp-card">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+                    <strong>已配置的精选规则</strong>
+                    <div class="dp-actions">
+                        <button is="emby-button" type="button" class="raised button-submit" id="btnSaveAll">保存配置</button>
+                        <button is="emby-button" type="button" class="raised" id="btnRunAll">立即刷新全部</button>
+                        <button is="emby-button" type="button" class="raised" id="btnForceAll">全部强制换一批</button>
+                    </div>
+                </div>
+                <div id="dpRulesList"></div>
+                <div id="dpEmptyHint" class="dp-muted" style="display:none; padding:12px 0;">
+                    暂无规则。点击上方「+ 每日电影精选」「+ 每日剧集精选」或「+ 自定义规则」快速创建，保存后即可自动按 Emby 计划任务每日轮换。
+                </div>
+            </div>
+
+            <div id="dpEditorCard" class="dp-card dp-editor">
+                <div id="dpEditorTitle" class="dp-editor-title">编辑规则</div>
+
+                <div class="dp-grid">
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fName" type="text" label="规则 / 目标合集(播放列表)名称" required="required" />
+                        <div class="fieldDescription">将自动创建或同步此名称的 Emby 合集 / 播放列表</div>
+                    </div>
+                    <div class="selectContainer">
+                        <select is="emby-select" id="fOutputType" label="输出载体">
+                            <option value="BoxSet">Emby 合集 (BoxSet，推荐，全员可见)</option>
+                            <option value="Playlist">Emby 播放列表 (Playlist)</option>
+                        </select>
+                    </div>
+                    <div class="selectContainer">
+                        <select is="emby-select" id="fMediaTypes" label="媒体类型">
+                            <option value="Movie">仅电影 (Movie)</option>
+                            <option value="Series">仅剧集 (Series)</option>
+                            <option value="Both">电影 + 剧集混合</option>
+                        </select>
+                    </div>
+                    <div class="selectContainer">
+                        <select is="emby-select" id="fSelectionMode" label="抽选策略">
+                            <option value="Balanced">均衡分桶（推荐：兼顾高分/加权与新鲜探索）</option>
+                            <option value="TopRated">高分优先（按评分与加权优先并轻微轮换）</option>
+                            <option value="Random">纯随机盲盒（符合条件池内均匀随机）</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div style="margin: 12px 0;">
+                    <div style="margin-bottom:6px; font-weight:500;">来源媒体库（不勾选 = 全部媒体库）</div>
+                    <div id="fLibrariesBox" class="dp-libs"></div>
+                </div>
+
+                <div class="dp-grid">
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fCount" type="number" min="1" max="500" label="每批数量" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fCooldownDays" type="number" min="0" max="365" label="防重冷却天数（0=不限制）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fMinRating" type="number" step="0.1" min="0" max="10" label="最低评分（0-10，0=不限）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fMaxPerLead" type="number" min="0" max="50" label="同主演/导演上限（0=不限）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fMinYear" type="number" min="0" max="2100" label="最早年份（0=不限）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fMaxYear" type="number" min="0" max="2100" label="最晚年份（0=不限）" />
+                    </div>
+                </div>
+
+                <div class="dp-grid">
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fIncludeGenres" type="text" label="仅包含流派（逗号分隔，留空不限）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fExcludeGenres" type="text" label="排除流派（逗号分隔）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fIncludeTags" type="text" label="仅包含标签（逗号分隔，留空不限）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fExcludeTags" type="text" label="排除标签（逗号分隔）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="fBoostTags" type="text" label="优先加权标签（可选，逗号分隔）" />
+                        <div class="fieldDescription">如 4K,杜比视界 或 LTX-中字,精修字幕；在均衡分桶中获优先配额</div>
+                    </div>
+                    <div class="selectContainer">
+                        <select is="emby-select" id="fExcludePlayedUser" label="跳过指定用户已看影片（可选）">
+                            <option value="">不按观看状态过滤（多用户共享推荐）</option>
+                        </select>
+                    </div>
+                    <div class="selectContainer" id="fPlaylistUserWrap">
+                        <select is="emby-select" id="fPlaylistUser" label="播放列表所属用户（仅 Playlist 模式）">
+                            <option value="">自动使用默认管理员</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div style="display:flex; flex-wrap:wrap; gap:18px; margin: 12px 0 16px 0;">
+                    <label class="checkboxContainer">
+                        <input is="emby-checkbox" type="checkbox" id="fEnabled" />
+                        <span>启用此规则（参与定时任务每日刷新）</span>
+                    </label>
+                    <label class="checkboxContainer">
+                        <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />
+                        <span>按作品去重（同一电影/剧集的多版本仅保留最优版本）</span>
+                    </label>
+                </div>
+
+                <div class="dp-actions">
+                    <button is="emby-button" type="button" class="raised button-submit" id="btnApplyRule">确定并应用到列表</button>
+                    <button is="emby-button" type="button" class="raised" id="btnCancelEdit">取消</button>
+                </div>
+            </div>
+
+            <div class="dp-muted" style="margin-top: 8px;">
+                提示：可在 Emby 后台「计划任务 → Daily Picks」中自定义每日刷新时间（默认每天 04:00），也可随时点上方按钮手动触发。
+            </div>
+        </div>
+    </div>
+</div>
+</body>
+</html>

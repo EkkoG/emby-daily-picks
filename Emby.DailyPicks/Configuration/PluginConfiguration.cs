@@ -1,0 +1,114 @@
+using System;
+using System.Collections.Generic;
+using MediaBrowser.Model.Plugins;
+
+namespace Emby.DailyPicks.Configuration
+{
+    public class PluginConfiguration : BasePluginConfiguration
+    {
+        public List<PickRule> Rules { get; set; } = new List<PickRule>();
+    }
+
+    public class PickRule
+    {
+        public string Id { get; set; } = Guid.NewGuid().ToString("N").Substring(0, 8);
+
+        public bool Enabled { get; set; } = true;
+
+        /// <summary>
+        /// Display name and target BoxSet / Playlist name in Emby.
+        /// </summary>
+        public string Name { get; set; } = "每日精选";
+
+        /// <summary>
+        /// "BoxSet" or "Playlist".
+        /// </summary>
+        public string OutputType { get; set; } = "BoxSet";
+
+        /// <summary>
+        /// Optional Emby User ID owning the playlist (empty = first admin user).
+        /// </summary>
+        public string PlaylistUserId { get; set; } = string.Empty;
+
+        /// <summary>
+        /// "Movie", "Series", or "Both".
+        /// </summary>
+        public string MediaTypes { get; set; } = "Movie";
+
+        /// <summary>
+        /// Comma-separated Emby Library (VirtualFolder) IDs. Empty = all libraries.
+        /// </summary>
+        public string LibraryIds { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Minimum CommunityRating (0-10 scale). 0 = no limit.
+        /// </summary>
+        public double MinRating { get; set; } = 7.5;
+
+        /// <summary>
+        /// Minimum production year (inclusive). 0 = no limit.
+        /// </summary>
+        public int MinYear { get; set; } = 0;
+
+        /// <summary>
+        /// Maximum production year (inclusive). 0 = no limit.
+        /// </summary>
+        public int MaxYear { get; set; } = 0;
+
+        /// <summary>
+        /// Comma-separated genres; if non-empty, item must match at least one.
+        /// </summary>
+        public string IncludeGenres { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Comma-separated genres; item is excluded if it matches any.
+        /// </summary>
+        public string ExcludeGenres { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Comma-separated tags; if non-empty, item must match at least one.
+        /// </summary>
+        public string IncludeTags { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Comma-separated tags; item is excluded if it matches any.
+        /// </summary>
+        public string ExcludeTags { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Optional comma-separated priority tags for balanced bucket boosting
+        /// (e.g. "4K,HDR,杜比视界" for general media, or "LTX-中字,精修字幕,LTX").
+        /// </summary>
+        public string BoostTags { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Optional Emby User ID to exclude already-played items. Empty = shared/no played filter.
+        /// </summary>
+        public string ExcludePlayedForUserId { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Number of items to pick per batch.
+        /// </summary>
+        public int Count { get; set; } = 30;
+
+        /// <summary>
+        /// Days before an already-picked item can be picked again. 0 = no cooldown.
+        /// </summary>
+        public int CooldownDays { get; set; } = 30;
+
+        /// <summary>
+        /// Max items sharing the same lead actor/director in one batch. 0 = unlimited.
+        /// </summary>
+        public int MaxPerLeadPerson { get; set; } = 1;
+
+        /// <summary>
+        /// "Balanced", "Random", or "TopRated".
+        /// </summary>
+        public string SelectionMode { get; set; } = "Balanced";
+
+        /// <summary>
+        /// Deduplicate multiple versions of the same movie/series by ProviderId or normalized title.
+        /// </summary>
+        public bool DedupByWork { get; set; } = true;
+    }
+}

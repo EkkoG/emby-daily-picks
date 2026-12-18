@@ -1,0 +1,444 @@
+define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-checkbox'], function (loading, toast) {
+    'use strict';
+
+    var PLUGIN_ID = '8b4d7e2a-3f1c-4a9e-b62d-9c5f0e81a4b2';
+
+    function genId() {
+        return Math.random().toString(16).slice(2, 10);
+    }
+
+    function escapeHtml(s) {
+        return String(s || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function parseCsv(s) {
+        return String(s || '')
+            .split(/[,，;；\n\r]+/)
+            .map(function (x) { return x.trim(); })
+            .filter(Boolean);
+    }
+
+    return function (view) {
+        var currentConfig = { Rules: [] };
+        var serverStatus = { Libraries: [], Users: [], RuleStatuses: [] };
+        var editingIndex = -1;
+
+        function statusByRuleId(id) {
+            var list = serverStatus.RuleStatuses || [];
+            for (var i = 0; i < list.length; i++) {
+                if (list[i].RuleId === id) {
+                    return list[i];
+                }
+            }
+            return null;
+        }
+
+        function libraryNameMap() {
+            var m = {};
+            (serverStatus.Libraries || []).forEach(function (l) {
+                m[String(l.Id)] = l.Name;
+            });
+            return m;
+        }
+
+        function showBanner(msg) {
+            var el = view.querySelector('#dpResultBanner');
+            if (!msg) {
+                el.style.display = 'none';
+                el.textContent = '';
+                return;
+            }
+            el.textContent = msg;
+            el.style.display = 'block';
+        }
+
+        function populateUserSelects() {
+            var users = serverStatus.Users || [];
+            var exclSel = view.querySelector('#fExcludePlayedUser');
+            var plSel = view.querySelector('#fPlaylistUser');
+
+            exclSel.innerHTML = '<option value="">不按观看状态过滤（多用户共享推荐）</option>';
+            plSel.innerHTML = '<option value="">自动使用默认管理员</option>';
+
+            users.forEach(function (u) {
+                var o1 = document.createElement('option');
+                o1.value = u.Id;
+                o1.textContent = u.Name;
+                exclSel.appendChild(o1);
+
+                var o2 = document.createElement('option');
+                o2.value = u.Id;
+                o2.textContent = u.Name;
+                plSel.appendChild(o2);
+            });
+        }
+
+        function renderLibraryCheckboxes(selectedCsv) {
+            var box = view.querySelector('#fLibrariesBox');
+            var selected = {};
+            parseCsv(selectedCsv).forEach(function (id) { selected[id] = true; });
+            var libs = serverStatus.Libraries || [];
+            if (!libs.length) {
+                box.innerHTML = '<span class="dp-muted">未读取到媒体库列表（默认扫描全部库）</span>';
+                return;
+            }
+            box.innerHTML = libs.map(function (l) {
+                var checked = selected[String(l.Id)] ? ' checked="checked"' : '';
+                var typeTag = l.CollectionType ? ' (' + escapeHtml(l.CollectionType) + ')' : '';
+                return '<label class="checkboxContainer" style="margin:0;">' +
+                    '<input is="emby-checkbox" type="checkbox" class="dp-lib-cb" value="' + escapeHtml(l.Id) + '"' + checked + ' />' +
+                    '<span>' + escapeHtml(l.Name) + typeTag + '</span>' +
+                    '</label>';
+            }).join('');
+        }
+
+        function renderRulesList() {
+            var rules = currentConfig.Rules || [];
+            var listEl = view.querySelector('#dpRulesList');
+            var emptyEl = view.querySelector('#dpEmptyHint');
+            var libMap = libraryNameMap();
+
+            if (!rules.length) {
+                listEl.innerHTML = '';
+                emptyEl.style.display = 'block';
+                return;
+            }
+            emptyEl.style.display = 'none';
+
+            listEl.innerHTML = rules.map(function (r, idx) {
+                var st = statusByRuleId(r.Id);
+                var libIds = parseCsv(r.LibraryIds);
+                var libNames = libIds.length
+                    ? libIds.map(function (id) { return libMap[id] || ('#' + id); }).join(', ')
+                    : '全部媒体库';
+                var mediaLabel = r.MediaTypes === 'Series' ? '剧集' : (r.MediaTypes === 'Both' ? '电影+剧集' : '电影');
+                var outLabel = r.OutputType === 'Playlist' ? '播放列表' : '合集';
+                var targetInfo = st && st.LastTargetId ? (' ID:' + st.LastTargetId) : '';
+                var lastInfo = st && st.LastDate
+                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + st.CurrentCount + ' 项 / 冷却记录 ' + st.CooldownTrackedCount + ' 项）')
+                    : '尚未执行过刷新';
+                var filters = [];
+                if (Number(r.MinRating) > 0) filters.push('评分≥' + r.MinRating);
+                if (Number(r.MinYear) > 0 || Number(r.MaxYear) > 0) filters.push('年份 ' + (r.MinYear || '') + '~' + (r.MaxYear || ''));
+                if (r.BoostTags) filters.push('加权: ' + r.BoostTags);
+
+                return '<div class="dp-rule-row' + (r.Enabled ? '' : ' dp-disabled') + '" data-idx="' + idx + '">' +
+                    '<div>' +
+                        '<div class="dp-rule-title">' +
+                            '<span>' + escapeHtml(r.Name) + '</span>' +
+                            '<span class="dp-badge ' + (r.Enabled ? '' : 'dp-badge-muted') + '">' + (r.Enabled ? '已启用' : '已停用') + '</span>' +
+                            '<span class="dp-badge dp-badge-blue">' + escapeHtml(outLabel + targetInfo) + '</span>' +
+                            '<span class="dp-badge dp-badge-muted">' + escapeHtml(mediaLabel + ' · ' + r.Count + '项 · 冷却' + r.CooldownDays + '天') + '</span>' +
+                        '</div>' +
+                        '<div class="dp-rule-meta">' +
+                            '来源: ' + escapeHtml(libNames) + (filters.length ? ' ｜ ' + escapeHtml(filters.join(' · ')) : '') +
+                            '<br/>' + escapeHtml(lastInfo) +
+                        '</div>' +
+                    '</div>' +
+                    '<div class="dp-actions">' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-edit" data-idx="' + idx + '">编辑</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-rotate" data-idx="' + idx + '">换一批</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-del" data-idx="' + idx + '">删除</button>' +
+                    '</div>' +
+                '</div>';
+            }).join('');
+
+            listEl.querySelectorAll('.dp-btn-edit').forEach(function (btn) {
+                btn.addEventListener('click', function () {
+                    openEditor(parseInt(btn.getAttribute('data-idx'), 10));
+                });
+            });
+            listEl.querySelectorAll('.dp-btn-rotate').forEach(function (btn) {
+                btn.addEventListener('click', function () {
+                    var idx = parseInt(btn.getAttribute('data-idx'), 10);
+                    var rule = (currentConfig.Rules || [])[idx];
+                    if (rule) {
+                        saveConfig().then(function () {
+                            return triggerRun(rule.Id, true);
+                        });
+                    }
+                });
+            });
+            listEl.querySelectorAll('.dp-btn-del').forEach(function (btn) {
+                btn.addEventListener('click', function () {
+                    var idx = parseInt(btn.getAttribute('data-idx'), 10);
+                    if (idx >= 0 && idx < currentConfig.Rules.length) {
+                        currentConfig.Rules.splice(idx, 1);
+                        if (editingIndex === idx) {
+                            closeEditor();
+                        }
+                        renderRulesList();
+                        toast('已从列表移除，点击「保存配置」生效');
+                    }
+                });
+            });
+        }
+
+        function togglePlaylistUserVisibility() {
+            var wrap = view.querySelector('#fPlaylistUserWrap');
+            var outType = view.querySelector('#fOutputType').value;
+            wrap.style.display = outType === 'Playlist' ? '' : 'none';
+        }
+
+        function openEditor(index, presetRule) {
+            editingIndex = index;
+            var r = presetRule || (index >= 0 ? currentConfig.Rules[index] : {
+                Id: genId(),
+                Enabled: true,
+                Name: '每日精选',
+                OutputType: 'BoxSet',
+                PlaylistUserId: '',
+                MediaTypes: 'Movie',
+                LibraryIds: '',
+                MinRating: 7.5,
+                MinYear: 0,
+                MaxYear: 0,
+                IncludeGenres: '',
+                ExcludeGenres: '',
+                IncludeTags: '',
+                ExcludeTags: '',
+                BoostTags: '',
+                ExcludePlayedForUserId: '',
+                Count: 30,
+                CooldownDays: 30,
+                MaxPerLeadPerson: 1,
+                SelectionMode: 'Balanced',
+                DedupByWork: true
+            });
+
+            view.querySelector('#dpEditorTitle').textContent = index >= 0 ? ('编辑规则：' + r.Name) : '新建精选规则';
+            view.querySelector('#fName').value = r.Name || '';
+            view.querySelector('#fOutputType').value = r.OutputType || 'BoxSet';
+            view.querySelector('#fMediaTypes').value = r.MediaTypes || 'Movie';
+            view.querySelector('#fSelectionMode').value = r.SelectionMode || 'Balanced';
+            view.querySelector('#fCount').value = r.Count != null ? r.Count : 30;
+            view.querySelector('#fCooldownDays').value = r.CooldownDays != null ? r.CooldownDays : 30;
+            view.querySelector('#fMinRating').value = r.MinRating != null ? r.MinRating : 0;
+            view.querySelector('#fMaxPerLead').value = r.MaxPerLeadPerson != null ? r.MaxPerLeadPerson : 1;
+            view.querySelector('#fMinYear').value = r.MinYear != null ? r.MinYear : 0;
+            view.querySelector('#fMaxYear').value = r.MaxYear != null ? r.MaxYear : 0;
+            view.querySelector('#fIncludeGenres').value = r.IncludeGenres || '';
+            view.querySelector('#fExcludeGenres').value = r.ExcludeGenres || '';
+            view.querySelector('#fIncludeTags').value = r.IncludeTags || '';
+            view.querySelector('#fExcludeTags').value = r.ExcludeTags || '';
+            view.querySelector('#fBoostTags').value = r.BoostTags || '';
+            view.querySelector('#fExcludePlayedUser').value = r.ExcludePlayedForUserId || '';
+            view.querySelector('#fPlaylistUser').value = r.PlaylistUserId || '';
+            view.querySelector('#fEnabled').checked = r.Enabled !== false;
+            view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
+
+            renderLibraryCheckboxes(r.LibraryIds || '');
+            togglePlaylistUserVisibility();
+
+            var card = view.querySelector('#dpEditorCard');
+            card.style.display = 'block';
+            card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+
+        function closeEditor() {
+            editingIndex = -1;
+            view.querySelector('#dpEditorCard').style.display = 'none';
+        }
+
+        function readRuleFromEditor() {
+            var name = (view.querySelector('#fName').value || '').trim();
+            if (!name) {
+                toast('请填写规则 / 目标合集名称');
+                return null;
+            }
+            var selectedLibs = [];
+            view.querySelectorAll('.dp-lib-cb').forEach(function (cb) {
+                if (cb.checked) {
+                    selectedLibs.push(cb.value);
+                }
+            });
+            var existingId = (editingIndex >= 0 && currentConfig.Rules[editingIndex])
+                ? currentConfig.Rules[editingIndex].Id
+                : genId();
+
+            return {
+                Id: existingId || genId(),
+                Enabled: !!view.querySelector('#fEnabled').checked,
+                Name: name,
+                OutputType: view.querySelector('#fOutputType').value || 'BoxSet',
+                PlaylistUserId: view.querySelector('#fPlaylistUser').value || '',
+                MediaTypes: view.querySelector('#fMediaTypes').value || 'Movie',
+                LibraryIds: selectedLibs.join(','),
+                MinRating: parseFloat(view.querySelector('#fMinRating').value) || 0,
+                MinYear: parseInt(view.querySelector('#fMinYear').value, 10) || 0,
+                MaxYear: parseInt(view.querySelector('#fMaxYear').value, 10) || 0,
+                IncludeGenres: (view.querySelector('#fIncludeGenres').value || '').trim(),
+                ExcludeGenres: (view.querySelector('#fExcludeGenres').value || '').trim(),
+                IncludeTags: (view.querySelector('#fIncludeTags').value || '').trim(),
+                ExcludeTags: (view.querySelector('#fExcludeTags').value || '').trim(),
+                BoostTags: (view.querySelector('#fBoostTags').value || '').trim(),
+                ExcludePlayedForUserId: view.querySelector('#fExcludePlayedUser').value || '',
+                Count: Math.max(1, parseInt(view.querySelector('#fCount').value, 10) || 30),
+                CooldownDays: Math.max(0, parseInt(view.querySelector('#fCooldownDays').value, 10) || 0),
+                MaxPerLeadPerson: Math.max(0, parseInt(view.querySelector('#fMaxPerLead').value, 10) || 0),
+                SelectionMode: view.querySelector('#fSelectionMode').value || 'Balanced',
+                DedupByWork: !!view.querySelector('#fDedupByWork').checked
+            };
+        }
+
+        function loadAll() {
+            loading.show();
+            return Promise.all([
+                ApiClient.getPluginConfiguration(PLUGIN_ID),
+                ApiClient.getJSON(ApiClient.getUrl('DailyPicks/Status')).catch(function () {
+                    return { Libraries: [], Users: [], RuleStatuses: [] };
+                })
+            ]).then(function (arr) {
+                currentConfig = arr[0] || { Rules: [] };
+                if (!Array.isArray(currentConfig.Rules)) {
+                    currentConfig.Rules = [];
+                }
+                serverStatus = arr[1] || { Libraries: [], Users: [], RuleStatuses: [] };
+                populateUserSelects();
+                renderRulesList();
+                loading.hide();
+            }).catch(function (err) {
+                loading.hide();
+                toast('加载配置失败: ' + (err && err.message ? err.message : err));
+            });
+        }
+
+        function saveConfig() {
+            loading.show();
+            return ApiClient.updatePluginConfiguration(PLUGIN_ID, currentConfig).then(function (res) {
+                loading.hide();
+                Dashboard.processPluginConfigurationUpdateResult(res);
+                return res;
+            }).catch(function (err) {
+                loading.hide();
+                toast('保存失败: ' + (err && err.message ? err.message : err));
+                throw err;
+            });
+        }
+
+        function triggerRun(ruleId, forceRotate) {
+            loading.show();
+            return ApiClient.ajax({
+                type: 'POST',
+                url: ApiClient.getUrl('DailyPicks/Run'),
+                data: JSON.stringify({
+                    RuleId: ruleId || '',
+                    ForceRotate: !!forceRotate
+                }),
+                contentType: 'application/json',
+                dataType: 'json'
+            }).then(function (resp) {
+                loading.hide();
+                var results = (resp && resp.Results) || [];
+                if (!results.length) {
+                    showBanner('没有可执行的已启用规则。');
+                } else {
+                    var lines = results.map(function (r) {
+                        var idPart = r.TargetId ? (' [' + r.OutputType + ' ID=' + r.TargetId + ']') : '';
+                        return '• ' + r.RuleName + idPart + '：' + r.Message;
+                    });
+                    showBanner(lines.join('\n'));
+                }
+                toast('每日精选同步完成');
+                return loadAll();
+            }).catch(function (err) {
+                loading.hide();
+                toast('执行失败: ' + (err && err.message ? err.message : err));
+            });
+        }
+
+        view.querySelector('#fOutputType').addEventListener('change', togglePlaylistUserVisibility);
+
+        view.querySelector('#btnAddMoviePreset').addEventListener('click', function () {
+            openEditor(-1, {
+                Id: genId(),
+                Enabled: true,
+                Name: '每日电影精选',
+                OutputType: 'BoxSet',
+                PlaylistUserId: '',
+                MediaTypes: 'Movie',
+                LibraryIds: '',
+                MinRating: 7.5,
+                MinYear: 0,
+                MaxYear: 0,
+                IncludeGenres: '',
+                ExcludeGenres: '',
+                IncludeTags: '',
+                ExcludeTags: '',
+                BoostTags: '',
+                ExcludePlayedForUserId: '',
+                Count: 30,
+                CooldownDays: 30,
+                MaxPerLeadPerson: 1,
+                SelectionMode: 'Balanced',
+                DedupByWork: true
+            });
+        });
+
+        view.querySelector('#btnAddSeriesPreset').addEventListener('click', function () {
+            openEditor(-1, {
+                Id: genId(),
+                Enabled: true,
+                Name: '每日剧集精选',
+                OutputType: 'BoxSet',
+                PlaylistUserId: '',
+                MediaTypes: 'Series',
+                LibraryIds: '',
+                MinRating: 7.5,
+                MinYear: 0,
+                MaxYear: 0,
+                IncludeGenres: '',
+                ExcludeGenres: '',
+                IncludeTags: '',
+                ExcludeTags: '',
+                BoostTags: '',
+                ExcludePlayedForUserId: '',
+                Count: 20,
+                CooldownDays: 30,
+                MaxPerLeadPerson: 2,
+                SelectionMode: 'Balanced',
+                DedupByWork: true
+            });
+        });
+
+        view.querySelector('#btnAddCustomRule').addEventListener('click', function () {
+            openEditor(-1);
+        });
+
+        view.querySelector('#btnApplyRule').addEventListener('click', function () {
+            var rule = readRuleFromEditor();
+            if (!rule) return;
+            if (editingIndex >= 0) {
+                currentConfig.Rules[editingIndex] = rule;
+            } else {
+                currentConfig.Rules.push(rule);
+            }
+            closeEditor();
+            renderRulesList();
+            saveConfig();
+        });
+
+        view.querySelector('#btnCancelEdit').addEventListener('click', closeEditor);
+
+        view.querySelector('#btnSaveAll').addEventListener('click', function () {
+            saveConfig();
+        });
+
+        view.querySelector('#btnRunAll').addEventListener('click', function () {
+            saveConfig().then(function () { return triggerRun('', false); });
+        });
+
+        view.querySelector('#btnForceAll').addEventListener('click', function () {
+            saveConfig().then(function () { return triggerRun('', true); });
+        });
+
+        view.addEventListener('viewshow', function () {
+            showBanner('');
+            loadAll();
+        });
+    };
+});

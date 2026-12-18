@@ -1,0 +1,39 @@
+name: Build & Test Emby.DailyPicks
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore & Test
+        run: |
+          dotnet test Emby.DailyPicks.Tests/Emby.DailyPicks.Tests.csproj -c Release
+
+      - name: Build Plugin Release DLL
+        run: |
+          dotnet build Emby.DailyPicks/Emby.DailyPicks.csproj -c Release
+
+      - name: Upload DLL Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Emby.DailyPicks
+          path: Emby.DailyPicks/bin/Release/netstandard2.0/Emby.DailyPicks.dll
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Emby.DailyPicks/bin/Release/netstandard2.0/Emby.DailyPicks.dll
