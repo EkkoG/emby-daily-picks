@@ -84,6 +84,38 @@
             </div>
 
             <div class="dp-card">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+                    <div>
+                        <strong>环境与全网信号（v5.0 可选，全局共享，离线自动跳过）</strong>
+                        <div class="dp-muted">天气使用免费开源 Open-Meteo（免 Key，每日仅请求 1 次）；TMDB 热播需填写 TMDB API Key / Read Access Token（留空关闭）。</div>
+                    </div>
+                    <div class="dp-actions">
+                        <button is="emby-button" type="button" class="raised" id="btnTestExternal">测试天气 / TMDB 连通性</button>
+                    </div>
+                </div>
+                <div style="margin-bottom:10px;">
+                    <label class="checkboxContainer">
+                        <input is="emby-checkbox" type="checkbox" id="extWeatherEnabled" />
+                        <span>启用本地实时天气氛围（雨夜悬疑/寒冬治愈/晴夏冒险）</span>
+                    </label>
+                </div>
+                <div class="dp-grid">
+                    <div class="inputContainer">
+                        <input is="emby-input" id="extWeatherLoc" type="text" label="城市名称（用于导语展示）" placeholder="如 上海 / 北京 / 深圳" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="extWeatherLat" type="text" label="纬度 (Latitude)" placeholder="如 31.23" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="extWeatherLon" type="text" label="经度 (Longitude)" placeholder="如 121.47" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="extTmdbKey" type="password" label="TMDB API Key / Token（可选，匹配全网本周热播）" placeholder="留空不启用" />
+                    </div>
+                </div>
+            </div>
+
+            <div class="dp-card">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
                     <strong>已配置的精选规则</strong>
                     <div class="dp-actions">
@@ -233,11 +265,11 @@
                     </label>
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fEnableRichDims" />
-                        <span>启用全维度策展增强（公历+农历节日/四季/周末片长/周年纪念/演员生日/弃看负反馈/友邻热看/地区与4K规格）</span>
+                        <span>启用 v5.0 全维度策展增强（24维：节日/影展季/天气/TMDB热播/续集防剧透/大师补完/双片联映/反茧房盲盒/去年同月记忆/剧集续追/洗版重温等）</span>
                     </label>
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fAllowRewatch" />
-                        <span>允许 1~2 个「久违重温」槽位（超过 1 年未重看的红心经典）</span>
+                        <span>允许 1~2 个「久违重温 / 4K洗版重温」槽位（超过1年未重看或洗版升级的红心经典）</span>
                     </label>
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />

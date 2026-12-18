@@ -8,7 +8,38 @@ namespace Emby.DailyPicks.Configuration
     {
         public LlmSettings Llm { get; set; } = new LlmSettings();
 
+        public ExternalSignalsSettings External { get; set; } = new ExternalSignalsSettings();
+
         public List<PickRule> Rules { get; set; } = new List<PickRule>();
+    }
+
+    public class ExternalSignalsSettings
+    {
+        /// <summary>
+        /// Enable optional daily local weather mood curation via Open-Meteo (free, no API key required).
+        /// </summary>
+        public bool WeatherEnabled { get; set; } = false;
+
+        /// <summary>
+        /// Display name of the location (e.g. "上海", "北京", "Tokyo").
+        /// </summary>
+        public string WeatherLocationName { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Latitude in decimal degrees (e.g. "31.23").
+        /// </summary>
+        public string WeatherLatitude { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Longitude in decimal degrees (e.g. "121.47").
+        /// </summary>
+        public string WeatherLongitude { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Optional TMDB API Key (v3 API key or v4 Read Access Token) to match weekly global trending movies &amp; TV against local library.
+        /// Leave empty to disable cleanly with zero external calls.
+        /// </summary>
+        public string TmdbApiKey { get; set; } = string.Empty;
     }
 
     public class LlmSettings

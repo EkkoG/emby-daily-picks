@@ -8,11 +8,27 @@ using Emby.DailyPicks.Configuration;
 
 namespace Emby.DailyPicks.Engine
 {
+    public class WeatherContextInfo
+    {
+        public string LocationLabel { get; set; } = string.Empty;
+        public string ConditionLabel { get; set; } = string.Empty;
+        public string CategoryLabel { get; set; } = string.Empty;
+        public string MoodHint { get; set; } = string.Empty;
+        public HashSet<string> MoodKeywords { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public class ExternalContextInfo
+    {
+        public WeatherContextInfo Weather { get; set; }
+        public HashSet<string> TmdbTrendingKeys { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    }
+
     public class CandidateItem
     {
         public long InternalId { get; set; }
         public string Name { get; set; } = string.Empty;
         public string MediaType { get; set; } = "Movie"; // "Movie" or "Series"
+        public string TmdbKey { get; set; } = string.Empty; // "Movie:123" or "Series:456"
         public double? CommunityRating { get; set; }
         public double? CriticRating { get; set; }
         public int? ProductionYear { get; set; }
@@ -36,10 +52,23 @@ namespace Emby.DailyPicks.Engine
         public int RecentPeerPlayUsers { get; set; }
         public string AnniversaryNote { get; set; } = string.Empty;
         public string BirthdayPersonNote { get; set; } = string.Empty;
+        public string FranchiseKey { get; set; } = string.Empty;
+        public string FranchiseName { get; set; } = string.Empty;
+        public int FranchiseOrder { get; set; }
+        public bool IsFranchiseNext { get; set; }
+        public bool IsFranchiseSpoiler { get; set; }
+        public string FilmographyGapCreator { get; set; } = string.Empty;
         public bool IsDustyGem { get; set; }
         public bool IsCultGem { get; set; }
         public bool IsNostalgiaRewatch { get; set; }
+        public bool IsUpgradeRewatch { get; set; }
         public bool IsPostBingeMatch { get; set; }
+        public bool IsSeasonalMemoryMatch { get; set; }
+        public bool IsAntiBubbleWildcard { get; set; }
+        public string WildcardReason { get; set; } = string.Empty;
+        public bool IsSeriesCatchup { get; set; }
+        public string SeriesCatchupNote { get; set; } = string.Empty;
+        public bool IsTmdbTrending { get; set; }
         public bool IsPlayed { get; set; }
     }
 
@@ -105,7 +134,8 @@ namespace Emby.DailyPicks.Engine
             bool forceRotate,
             int? customSeed = null,
             IReadOnlyList<CandidateItem> profileContextItems = null,
-            IReadOnlyList<UserInteraction> interactions = null)
+            IReadOnlyList<UserInteraction> interactions = null,
+            ExternalContextInfo externalContext = null)
         {
             if (rule == null)
             {
@@ -289,7 +319,8 @@ namespace Emby.DailyPicks.Engine
                     targetCount,
                     maxPerLead,
                     todayLocal.ToUniversalTime(),
-                    rng);
+                    rng,
+                    externalContext);
             }
             else if (string.Equals(mode, "Random", StringComparison.OrdinalIgnoreCase))
             {

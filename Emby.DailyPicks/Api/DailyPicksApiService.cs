@@ -41,6 +41,17 @@ namespace Emby.DailyPicks.Api
         public int TimeoutSeconds { get; set; }
     }
 
+    [Route("/DailyPicks/TestExternal", "POST", Summary = "Test optional Open-Meteo weather and TMDB trending external signals")]
+    [Authenticated(Roles = "Admin")]
+    public class TestExternalSignalsRequest : IReturn<ExternalSignalsTestResult>
+    {
+        public bool WeatherEnabled { get; set; }
+        public string WeatherLocationName { get; set; }
+        public string WeatherLatitude { get; set; }
+        public string WeatherLongitude { get; set; }
+        public string TmdbApiKey { get; set; }
+    }
+
     [Route("/DailyPicks/UserPicks", "GET", Summary = "Get personalized daily pick ItemIds for a user (falls back to shared rule picks)")]
     [Authenticated]
     public class GetUserPicksRequest : IReturn<UserPicksLookupResult>
@@ -197,6 +208,24 @@ namespace Emby.DailyPicks.Api
         public Task<object> Post(TestLlmRequest request)
         {
             return TestLlmInternalAsync(request);
+        }
+
+        public Task<object> Post(TestExternalSignalsRequest request)
+        {
+            return TestExternalInternalAsync(request);
+        }
+
+        private async Task<object> TestExternalInternalAsync(TestExternalSignalsRequest request)
+        {
+            var settings = new ExternalSignalsSettings
+            {
+                WeatherEnabled = request?.WeatherEnabled ?? false,
+                WeatherLocationName = request?.WeatherLocationName ?? string.Empty,
+                WeatherLatitude = request?.WeatherLatitude ?? string.Empty,
+                WeatherLongitude = request?.WeatherLongitude ?? string.Empty,
+                TmdbApiKey = request?.TmdbApiKey ?? string.Empty,
+            };
+            return await _service.TestExternalSignalsAsync(settings, CancellationToken.None).ConfigureAwait(false);
         }
 
         private async Task<object> TestLlmInternalAsync(TestLlmRequest request)

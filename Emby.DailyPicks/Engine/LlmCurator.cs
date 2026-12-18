@@ -32,19 +32,20 @@ namespace Emby.DailyPicks.Engine
 
         public static string SystemPrompt =>
             "你是一位品位出众、阅片无数的私人影视策展主编（类似豆瓣/Criterion 资深影评编辑）。\n" +
-            "你的任务是从系统粗召回的真实媒体库候选列表中，结合今日历法/节日/季节节奏、用户口味代表作、最近刚看完的作品以及策展指令，精选出指定数量的今日推荐，并撰写一段有质感的今日策展导语。\n\n" +
+            "你的任务是从系统粗召回的真实媒体库候选列表中，结合今日历法/节日/影展季/本地天气/季节节奏、用户口味代表作、最近刚看完的作品以及策展指令，精选出指定数量的今日推荐，并撰写一段有质感的今日策展导语。\n\n" +
             "严格规则：\n" +
             "1. 你只能从候选列表 `candidates` 中挑选真实存在的 `id`，严禁编造或修改任何 `id`。\n" +
             "2. 严格遵守数量要求 `target_count`（若指定了 `movie_quota` 与 `series_quota`，务必严格满足电影与剧集的数量配比）。\n" +
             "3. 注重整体调性协调、地区与情绪调色盘搭配：兼顾硬核烧脑、轻松解压、视觉奇观与情感共鸣，避免一整屏沉重压抑或画风割裂（如无明确需求，勿把低龄少儿动画或剪辑水片混入严肃影单）。\n" +
-            "4. 善用上下文彩蛋但克制自然：若 `calendar_context` 含节日/临近节日或周末长假，可点缀 15%~25% 应景片；若候选带 `anniversary`（周年纪念）、`birthday`（主演/导演生日）、`server_buzz`（友邻热看）、`cult`（高红心小众神作）、`dusty_gem`（吃灰遗珠）、`rewatch`（久违重温）、`post_binge`（刚看完接档）标记，优先挑出最出彩的几部并在导语或入选理由中自然点出。\n" +
-            "5. 必须严格遵守用户的 `curator_prompt`（策展指令）。\n" +
-            "6. 仅输出一个合法的 JSON 对象，不要 markdown 代码块，不要多余解释，全部使用简体中文：\n" +
+            "4. 善用全维度上下文彩蛋但克制自然：若 `calendar_context` 含节日/影展季或 `weather_context` 含雨雪天气，可点缀 15%~25% 应景片；若候选带有 `signals`（如系列续集追看、大师/常追影人补完、顶配洗版重温、反茧房拓圈盲盒、去年同月口味记忆、剧集回血续追、全网TMDB热播、周年纪念、主演/导演生日、友邻热看、高红心小众神作、吃灰遗珠、刚看完接档等），优先挑出最出彩的几部并在导语或入选理由中自然点出。\n" +
+            "5. 【影迷双片联映 Double Feature】：当 `target_count >= 10` 时，请在所选片单中刻意安排 1~2 组有趣的「双片联映」搭配（如同一导演/主创的不同时期对照、主题镜像互文、或紧张悬疑+轻松喜剧的解腻组合），并在 `editorial` 导语中自然点出至少一组双片联映推荐，同时在对应两部影片的 `reason` 中标明联映呼应。\n" +
+            "6. 必须严格遵守用户的 `curator_prompt`（策展指令）。\n" +
+            "7. 仅输出一个合法的 JSON 对象，不要 markdown 代码块，不要多余解释，全部使用简体中文：\n" +
             "{\n" +
             "  \"theme\": \"4~12字今日微主题（简洁有质感，不带引号）\",\n" +
-            "  \"editorial\": \"90~150字今日策展专栏导语（自然有温度，结合今天的时间/节气氛围与3~5部代表作或彩蛋亮点，不要机械报流水账）\",\n" +
+            "  \"editorial\": \"100~170字今日策展专栏导语（自然有温度，结合今天的节气/天气/影展氛围、1组双片联映与3~5部代表作亮点，不要机械报流水账）\",\n" +
             "  \"picks\": [\n" +
-            "    {\"id\": 12345, \"reason\": \"10~20字入选理由\"}\n" +
+            "    {\"id\": 12345, \"reason\": \"10~22字入选理由\"}\n" +
             "  ]\n" +
             "}";
 
@@ -54,7 +55,8 @@ namespace Emby.DailyPicks.Engine
             IReadOnlyList<CandidateItem> tasteSeeds,
             DateTime todayLocal,
             int targetCount,
-            IReadOnlyList<CandidateItem> recentFinished = null)
+            IReadOnlyList<CandidateItem> recentFinished = null,
+            ExternalContextInfo externalContext = null)
         {
             var isMixed = string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase);
             var moviePct = Math.Max(0, Math.Min(100, rule.MovieRatioPercent));
@@ -79,11 +81,26 @@ namespace Emby.DailyPicks.Engine
                     sb.Append($",\"holiday\":{JsonString(cal.HolidayLabel)}");
                 }
 
+                if (!string.IsNullOrEmpty(cal.FestivalLabel))
+                {
+                    sb.Append($",\"festival_season\":{JsonString(cal.FestivalLabel)}");
+                }
+
                 if (!string.IsNullOrEmpty(cal.MoodGuidance))
                 {
                     sb.Append($",\"mood_hint\":{JsonString(cal.MoodGuidance)}");
                 }
 
+                sb.Append("},\n");
+            }
+
+            var weather = externalContext?.Weather;
+            if (weather != null && !string.IsNullOrEmpty(weather.ConditionLabel))
+            {
+                sb.Append("  \"weather_context\": {");
+                sb.Append($"\"location\":{JsonString(weather.LocationLabel)},");
+                sb.Append($"\"condition\":{JsonString(weather.ConditionLabel)},");
+                sb.Append($"\"mood_hint\":{JsonString(weather.MoodHint)}");
                 sb.Append("},\n");
             }
 
@@ -171,13 +188,20 @@ namespace Emby.DailyPicks.Engine
                 sb.Append($"\"cast\":{JsonString(castStr)}");
 
                 var signals = new List<string>();
+                if (c.IsFranchiseNext) signals.Add($"系列续集追看({c.FranchiseName}第{c.FranchiseOrder}部)");
+                if (!string.IsNullOrEmpty(c.FilmographyGapCreator)) signals.Add($"大师/常追影人补完({c.FilmographyGapCreator})");
+                if (c.IsUpgradeRewatch) signals.Add(string.IsNullOrEmpty(c.QualityBadge) ? "顶配洗版重温" : $"顶配洗版重温({c.QualityBadge})");
+                else if (c.IsNostalgiaRewatch) signals.Add("久违重温红心经典");
+                if (c.IsSeriesCatchup) signals.Add(string.IsNullOrEmpty(c.SeriesCatchupNote) ? "高分剧集回血续追" : $"剧集续追({c.SeriesCatchupNote})");
+                if (c.IsTmdbTrending) signals.Add("全网TMDB本周热播×库内已有");
+                if (c.IsAntiBubbleWildcard) signals.Add(string.IsNullOrEmpty(c.WildcardReason) ? "反茧房拓圈盲盒" : $"反茧房拓圈({c.WildcardReason})");
+                if (c.IsSeasonalMemoryMatch) signals.Add("去年同月口味记忆");
                 if (!string.IsNullOrEmpty(c.AnniversaryNote)) signals.Add(c.AnniversaryNote);
                 if (!string.IsNullOrEmpty(c.BirthdayPersonNote)) signals.Add(c.BirthdayPersonNote);
                 if (c.RecentPeerPlayUsers >= 2) signals.Add($"友邻近14天热看({c.RecentPeerPlayUsers}人)");
                 if (c.IsCultGem) signals.Add("高红心率小众神作");
                 if (c.IsDustyGem) signals.Add("吃灰高分遗珠");
                 if (c.IsPostBingeMatch) signals.Add("刚看完接档推荐");
-                if (c.IsNostalgiaRewatch) signals.Add("久违重温红心经典");
                 if (signals.Count > 0)
                 {
                     sb.Append($",\"signals\":{JsonString(string.Join(";", signals))}");

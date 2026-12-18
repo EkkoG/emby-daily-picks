@@ -403,5 +403,179 @@ namespace Emby.DailyPicks.Tests
             Assert.DoesNotContain(res.Selected, x => x.InternalId == 2); // Horror penalized by abandoned drop!
             Assert.True(res.Selected.Count(x => x.IsNostalgiaRewatch) <= 1); // For Count=3, maxRewatchSlots = 1
         }
+
+        [Fact]
+        public void SmartTasteV5_FranchiseContinuity_SpoilerGuard_And_FilmographyGap()
+        {
+            var today = new DateTime(2026, 12, 18);
+            var items = new List<CandidateItem>
+            {
+                // Franchise A (user watched Part 1 -> Part 2 should be boosted, Part 3 spoiler-guarded!)
+                new CandidateItem { InternalId = 1, Name = "Dune 1", MediaType = "Movie", CommunityRating = 8.4, ProductionYear = 2021, Genres = new List<string> { "科幻" }, People = new List<string> { "Villeneuve" }, LeadPerson = "Chalamet", FranchiseKey = "bs:10", FranchiseName = "沙丘系列", FranchiseOrder = 1, DedupKey = "f1" },
+                new CandidateItem { InternalId = 2, Name = "Dune 2", MediaType = "Movie", CommunityRating = 8.4, ProductionYear = 2024, Genres = new List<string> { "科幻" }, People = new List<string> { "Villeneuve" }, LeadPerson = "Zendaya", FranchiseKey = "bs:10", FranchiseName = "沙丘系列", FranchiseOrder = 2, DedupKey = "f2" },
+                new CandidateItem { InternalId = 3, Name = "Dune 3", MediaType = "Movie", CommunityRating = 8.6, ProductionYear = 2026, Genres = new List<string> { "科幻" }, People = new List<string> { "Villeneuve" }, LeadPerson = "Pugh", FranchiseKey = "bs:10", FranchiseName = "沙丘系列", FranchiseOrder = 3, DedupKey = "f3" },
+                // Franchise B (user NEVER watched Part 1 -> Part 2 should be spoiler-guarded!)
+                new CandidateItem { InternalId = 4, Name = "Matrix 1", MediaType = "Movie", CommunityRating = 8.5, ProductionYear = 1999, Genres = new List<string> { "动作" }, LeadPerson = "Keanu1", FranchiseKey = "bs:20", FranchiseName = "黑客帝国", FranchiseOrder = 1, DedupKey = "f4" },
+                new CandidateItem { InternalId = 5, Name = "Matrix 2", MediaType = "Movie", CommunityRating = 8.9, ProductionYear = 2003, Genres = new List<string> { "动作" }, LeadPerson = "Keanu2", FranchiseKey = "bs:20", FranchiseName = "黑客帝国", FranchiseOrder = 2, DedupKey = "f5" },
+                // Filmography gap: user favorited 2 Kore-eda films -> unwatched Kore-eda film (8) should be tagged & boosted!
+                new CandidateItem { InternalId = 6, Name = "Kore-eda Old 1", MediaType = "Movie", CommunityRating = 8.4, ProductionYear = 2013, Genres = new List<string> { "家庭" }, People = new List<string> { "A1", "是枝裕和" }, LeadPerson = "A1", DedupKey = "f6" },
+                new CandidateItem { InternalId = 7, Name = "Kore-eda Old 2", MediaType = "Movie", CommunityRating = 8.5, ProductionYear = 2018, Genres = new List<string> { "家庭" }, People = new List<string> { "A2", "是枝裕和" }, LeadPerson = "A2", DedupKey = "f7" },
+                new CandidateItem { InternalId = 8, Name = "Kore-eda Unwatched", MediaType = "Movie", CommunityRating = 8.3, ProductionYear = 2015, Genres = new List<string> { "剧情" }, People = new List<string> { "A3", "是枝裕和" }, LeadPerson = "A3", DedupKey = "f8" },
+                // Filler
+                new CandidateItem { InternalId = 9, Name = "Plain Film", MediaType = "Movie", CommunityRating = 8.3, ProductionYear = 2016, Genres = new List<string> { "喜剧" }, LeadPerson = "X1", DedupKey = "f9" },
+            };
+
+            var interactions = new List<UserInteraction>
+            {
+                new UserInteraction { UserId = "u1", ItemInternalId = 1, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-20) },
+                new UserInteraction { UserId = "u1", ItemInternalId = 6, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-50) },
+                new UserInteraction { UserId = "u1", ItemInternalId = 7, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-40) },
+            };
+
+            var rule = new PickRule
+            {
+                Id = "v5_franchise",
+                Name = "V5 Franchise",
+                MediaTypes = "Movie",
+                MinRating = 8.0,
+                Count = 3,
+                CooldownDays = 0,
+                MaxPerLeadPerson = 1,
+                SelectionMode = "SmartTaste",
+                ProfileUserId = "u1",
+                EnableRichDimensions = true,
+                ExplorationPercent = 0,
+                DiversityStrength = 0.25,
+            };
+
+            var unwatchedPool = items.Where(x => x.InternalId != 1 && x.InternalId != 6 && x.InternalId != 7).ToList();
+            var res = SelectionEngine.SelectDailyItems(
+                rule,
+                unwatchedPool,
+                null,
+                today,
+                forceRotate: false,
+                customSeed: 77,
+                profileContextItems: items,
+                interactions: interactions);
+
+            Assert.Equal(3, res.Selected.Count);
+            var dune2 = res.Selected.FirstOrDefault(x => x.InternalId == 2);
+            var koreeda = res.Selected.FirstOrDefault(x => x.InternalId == 8);
+            Assert.NotNull(dune2);
+            Assert.True(dune2.IsFranchiseNext);
+            Assert.NotNull(koreeda);
+            Assert.Equal("是枝裕和", koreeda.FilmographyGapCreator);
+            // Spoiler guard keeps Dune 3 & Matrix 2 out when Part 2/Part 1 not yet watched!
+            Assert.DoesNotContain(res.Selected, x => x.InternalId == 3);
+            Assert.DoesNotContain(res.Selected, x => x.InternalId == 5);
+        }
+
+        [Fact]
+        public void SmartTasteV5_AntiBubbleWildcard_SeasonalMemory_Weather_Tmdb_And_Festival()
+        {
+            // May = Cannes Film Festival Season
+            var today = new DateTime(2026, 5, 15);
+            var cal = CalendarContext.Build(today);
+            Assert.Equal("戛纳电影节季", cal.FestivalLabel);
+
+            var oscar = CalendarContext.Build(new DateTime(2026, 2, 20));
+            Assert.Equal("奥斯卡颁奖季", oscar.FestivalLabel);
+
+            var items = new List<CandidateItem>
+            {
+                // User only ever watched North American Sci-Fi & Action in 2010s
+                new CandidateItem { InternalId = 1, Name = "Watched SciFi 1", MediaType = "Movie", CommunityRating = 8.2, ProductionYear = 2015, Region = "北美", Genres = new List<string> { "科幻", "动作" }, LeadPerson = "P1", DedupKey = "w1" },
+                // Prior-year May memory: watched a Mystery Crime film in May 2025!
+                new CandidateItem { InternalId = 2, Name = "May 2025 Noir", MediaType = "Movie", CommunityRating = 8.3, ProductionYear = 2017, Region = "北美", Genres = new List<string> { "悬疑", "犯罪" }, LeadPerson = "P2", DedupKey = "w2" },
+                // Candidate matching prior-year May memory + Rainy Weather mood
+                new CandidateItem { InternalId = 3, Name = "Rainy Noir Candidate", MediaType = "Movie", CommunityRating = 8.3, ProductionYear = 2018, Region = "北美", Genres = new List<string> { "悬疑", "犯罪" }, LeadPerson = "P3", DedupKey = "w3" },
+                // Candidate matching TMDB Weekly Trending
+                new CandidateItem { InternalId = 4, Name = "TMDB Trending Hit", MediaType = "Movie", CommunityRating = 8.3, ProductionYear = 2025, Region = "北美", Genres = new List<string> { "动作" }, LeadPerson = "P4", TmdbKey = "Movie:555001", DedupKey = "w4" },
+                // Anti-Bubble Wildcard: Top-5% 9.4 masterpiece in unseen genre ("纪录片") & unseen region ("欧洲")!
+                new CandidateItem { InternalId = 5, Name = "Unseen European Masterpiece", MediaType = "Movie", CommunityRating = 9.4, ProductionYear = 1994, Region = "欧洲", Genres = new List<string> { "纪录片" }, LeadPerson = "P5", DedupKey = "w5" },
+                // Series Catch-up candidate
+                new CandidateItem { InternalId = 6, Name = "Paused Great Series", MediaType = "Series", CommunityRating = 8.5, ProductionYear = 2022, Region = "北美", Genres = new List<string> { "科幻" }, LeadPerson = "P6", IsSeriesCatchup = true, SeriesCatchupNote = "已追 5 集，剧集有新季更新", DedupKey = "w6" },
+                // Upgrade Rewatch candidate
+                new CandidateItem { InternalId = 7, Name = "4K DV Remaster Classic", MediaType = "Movie", CommunityRating = 8.4, ProductionYear = 2008, Region = "北美", Genres = new List<string> { "动作" }, LeadPerson = "P7", QualitySpecScore = 0.85, QualityBadge = "4K/杜比视界", IsUpgradeRewatch = true, DedupKey = "w7" },
+                // Fillers
+                new CandidateItem { InternalId = 8, Name = "Filler 1", MediaType = "Movie", CommunityRating = 8.0, ProductionYear = 2016, Region = "北美", Genres = new List<string> { "动作" }, LeadPerson = "P8", DedupKey = "w8" },
+                new CandidateItem { InternalId = 9, Name = "Filler 2", MediaType = "Movie", CommunityRating = 8.0, ProductionYear = 2017, Region = "北美", Genres = new List<string> { "科幻" }, LeadPerson = "P9", DedupKey = "w9" },
+                new CandidateItem { InternalId = 10, Name = "Filler 3", MediaType = "Movie", CommunityRating = 8.0, ProductionYear = 2018, Region = "北美", Genres = new List<string> { "动作" }, LeadPerson = "P10", DedupKey = "w10" },
+            };
+
+            var interactions = new List<UserInteraction>
+            {
+                new UserInteraction { UserId = "u1", ItemInternalId = 1, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-60) },
+                new UserInteraction { UserId = "u1", ItemInternalId = 2, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = new DateTime(2025, 5, 18, 0, 0, 0, DateTimeKind.Utc) },
+            };
+
+            var weather = Emby.DailyPicks.Services.ExternalSignalsClient.ParseOpenMeteoWeather(
+                "{\"current\":{\"weather_code\":61,\"temperature_2m\":15.2}}", "上海");
+            Assert.NotNull(weather);
+            Assert.Equal("雨天氛围", weather.CategoryLabel);
+
+            var tmdbKeys = Emby.DailyPicks.Services.ExternalSignalsClient.ParseTmdbTrendingKeys(
+                "{\"results\":[{\"id\":555001,\"media_type\":\"movie\"},{\"id\":999002,\"media_type\":\"tv\"}]}");
+            Assert.Contains("Movie:555001", tmdbKeys);
+            Assert.Contains("Series:999002", tmdbKeys);
+
+            var extCtx = new ExternalContextInfo
+            {
+                Weather = weather,
+                TmdbTrendingKeys = tmdbKeys,
+            };
+
+            var rule = new PickRule
+            {
+                Id = "v5_all",
+                Name = "V5 All Signals",
+                MediaTypes = "Both",
+                MovieRatioPercent = 0,
+                MinRating = 8.0,
+                Count = 5,
+                CooldownDays = 0,
+                MaxPerLeadPerson = 1,
+                SelectionMode = "SmartTaste",
+                ProfileUserId = "u1",
+                EnableRichDimensions = true,
+                AllowNostalgiaRewatch = true,
+                ExplorationPercent = 20,
+                DiversityStrength = 0.30,
+            };
+
+            var pool = items.Where(x => x.InternalId >= 3).ToList();
+            var res = SelectionEngine.SelectDailyItems(
+                rule,
+                pool,
+                null,
+                today,
+                forceRotate: false,
+                customSeed: 99,
+                profileContextItems: items,
+                interactions: interactions,
+                externalContext: extCtx);
+
+            Assert.Equal(5, res.Selected.Count);
+            var wild = res.Selected.FirstOrDefault(x => x.InternalId == 5);
+            Assert.NotNull(wild);
+            Assert.True(wild.IsAntiBubbleWildcard);
+
+            var tmdbHit = res.Selected.FirstOrDefault(x => x.InternalId == 4);
+            Assert.NotNull(tmdbHit);
+            Assert.True(tmdbHit.IsTmdbTrending);
+
+            var noir = res.Selected.FirstOrDefault(x => x.InternalId == 3);
+            Assert.NotNull(noir);
+            Assert.True(noir.IsSeasonalMemoryMatch);
+
+            // Verify LLM prompt includes weather, festival, double-feature rule & v5.0 signals
+            var prompt = LlmCurator.BuildUserPrompt(rule, res.Selected, new List<CandidateItem> { items[1] }, today, 5, null, extCtx);
+            Assert.Contains("戛纳电影节季", prompt);
+            Assert.Contains("weather_context", prompt);
+            Assert.Contains("全网TMDB本周热播", prompt);
+            Assert.Contains("反茧房拓圈", prompt);
+            Assert.Contains("双片联映", LlmCurator.SystemPrompt);
+        }
     }
 }

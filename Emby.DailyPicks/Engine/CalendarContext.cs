@@ -13,6 +13,10 @@ namespace Emby.DailyPicks.Engine
         public string DayRhythm { get; set; } = string.Empty;
         public bool PreferLongRuntime { get; set; }
         public string HolidayLabel { get; set; } = string.Empty;
+        public string FestivalLabel { get; set; } = string.Empty;
+        public string FestivalHint { get; set; } = string.Empty;
+        public HashSet<string> FestivalRegions { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> FestivalGenres { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string MoodGuidance { get; set; } = string.Empty;
         public HashSet<string> SeasonalMoodKeywords { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
@@ -44,6 +48,7 @@ namespace Emby.DailyPicks.Engine
             var (lunarMonth, lunarDay, isLeap, isLunarNewYearsEve, lunarText) = GetLunarDate(d);
             var (season, seasonKeywords, seasonHint) = GetSeasonInfo(d.Month);
             var (holidayLabel, holidayKeywords, holidayHint, isHolidayLeisure) = DetectHolidayOrUpcoming(d);
+            var (festivalLabel, festivalRegions, festivalGenres, festivalHint) = GetFestivalSeason(d);
 
             var isWeekendLike = dow == DayOfWeek.Friday || dow == DayOfWeek.Saturday || dow == DayOfWeek.Sunday || isHolidayLeisure;
             var dayRhythm = dow == DayOfWeek.Friday
@@ -60,6 +65,7 @@ namespace Emby.DailyPicks.Engine
 
             var hints = new List<string>();
             if (!string.IsNullOrEmpty(holidayHint)) hints.Add(holidayHint);
+            if (!string.IsNullOrEmpty(festivalHint)) hints.Add(festivalHint);
             if (!string.IsNullOrEmpty(seasonHint)) hints.Add(seasonHint);
 
             return new CalendarContextInfo
@@ -70,6 +76,10 @@ namespace Emby.DailyPicks.Engine
                 DayRhythm = dayRhythm,
                 PreferLongRuntime = isWeekendLike,
                 HolidayLabel = holidayLabel,
+                FestivalLabel = festivalLabel,
+                FestivalHint = festivalHint,
+                FestivalRegions = new HashSet<string>(festivalRegions, StringComparer.OrdinalIgnoreCase),
+                FestivalGenres = new HashSet<string>(festivalGenres, StringComparer.OrdinalIgnoreCase),
                 MoodGuidance = string.Join("；", hints),
                 SeasonalMoodKeywords = moodKeywords,
             };
@@ -188,6 +198,50 @@ namespace Emby.DailyPicks.Engine
             }
 
             return string.Empty;
+        }
+
+        private static (string Label, string[] Regions, string[] Genres, string Hint) GetFestivalSeason(DateTime d)
+        {
+            var m = d.Month;
+            var day = d.Day;
+
+            if (m == 2 || (m == 3 && day <= 20))
+            {
+                return (
+                    "奥斯卡颁奖季",
+                    new[] { "北美", "欧洲" },
+                    new[] { "剧情", "传记", "历史", "战争", "犯罪" },
+                    "正值奥斯卡颁奖季，可适当点缀欧美高分剧情、传记与影史颁奖季力作");
+            }
+
+            if (m == 5)
+            {
+                return (
+                    "戛纳电影节季",
+                    new[] { "欧洲", "日韩", "华语", "其他国际" },
+                    new[] { "剧情", "文艺", "犯罪", "悬疑" },
+                    "五月戛纳影展季，可适当点缀作者导演与欧洲/亚洲艺术口碑佳作");
+            }
+
+            if (m == 9)
+            {
+                return (
+                    "威尼斯/多伦多影展季",
+                    new[] { "欧洲", "北美", "其他国际" },
+                    new[] { "剧情", "悬疑", "惊悚", "科幻", "传记" },
+                    "秋季威尼斯与多伦多影展季，适合点缀国际视野高分剧情与风格化新作");
+            }
+
+            if (m == 11)
+            {
+                return (
+                    "金马/金鸡华语影展季",
+                    new[] { "华语" },
+                    new[] { "剧情", "犯罪", "历史", "家庭", "爱情" },
+                    "十一月华语影展季，可适当点缀华语高口碑剧情、港台经典与年代力作");
+            }
+
+            return (string.Empty, Array.Empty<string>(), Array.Empty<string>(), string.Empty);
         }
 
         private static (string Season, string[] Keywords, string Hint) GetSeasonInfo(int month)

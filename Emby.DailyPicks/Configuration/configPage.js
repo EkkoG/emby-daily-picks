@@ -23,7 +23,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
     }
 
     return function (view) {
-        var currentConfig = { Llm: {}, Rules: [] };
+        var currentConfig = { Llm: {}, External: {}, Rules: [] };
         var serverStatus = { Libraries: [], Users: [], RuleStatuses: [] };
         var editingIndex = -1;
 
@@ -38,6 +38,15 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (!cfg.Llm.ApiStyle) cfg.Llm.ApiStyle = 'auto';
             if (!cfg.Llm.TimeoutSeconds) cfg.Llm.TimeoutSeconds = 90;
             if (!cfg.Llm.RecallMultiplier) cfg.Llm.RecallMultiplier = 3;
+
+            if (!cfg.External || typeof cfg.External !== 'object') {
+                cfg.External = {};
+            }
+            if (cfg.External.WeatherEnabled == null) cfg.External.WeatherEnabled = false;
+            if (!cfg.External.WeatherLocationName) cfg.External.WeatherLocationName = '';
+            if (!cfg.External.WeatherLatitude) cfg.External.WeatherLatitude = '';
+            if (!cfg.External.WeatherLongitude) cfg.External.WeatherLongitude = '';
+            if (!cfg.External.TmdbApiKey) cfg.External.TmdbApiKey = '';
         }
 
         function renderLlmSettings() {
@@ -51,6 +60,23 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#llmTimeout').value = llm.TimeoutSeconds || 90;
             view.querySelector('#llmRecallMult').value = llm.RecallMultiplier || 3;
             toggleLlmBox();
+
+            var ext = currentConfig.External;
+            view.querySelector('#extWeatherEnabled').checked = !!ext.WeatherEnabled;
+            view.querySelector('#extWeatherLoc').value = ext.WeatherLocationName || '';
+            view.querySelector('#extWeatherLat').value = ext.WeatherLatitude || '';
+            view.querySelector('#extWeatherLon').value = ext.WeatherLongitude || '';
+            view.querySelector('#extTmdbKey').value = ext.TmdbApiKey || '';
+        }
+
+        function readExternalSettingsFromDom() {
+            return {
+                WeatherEnabled: !!view.querySelector('#extWeatherEnabled').checked,
+                WeatherLocationName: (view.querySelector('#extWeatherLoc').value || '').trim(),
+                WeatherLatitude: (view.querySelector('#extWeatherLat').value || '').trim(),
+                WeatherLongitude: (view.querySelector('#extWeatherLon').value || '').trim(),
+                TmdbApiKey: (view.querySelector('#extTmdbKey').value || '').trim()
+            };
         }
 
         function readLlmSettingsFromDom() {
@@ -403,6 +429,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
         function saveConfig() {
             currentConfig.Llm = readLlmSettingsFromDom();
+            currentConfig.External = readExternalSettingsFromDom();
             loading.show();
             return ApiClient.updatePluginConfiguration(PLUGIN_ID, currentConfig).then(function (res) {
                 loading.hide();
@@ -412,6 +439,40 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 loading.hide();
                 toast('保存失败: ' + (err && err.message ? err.message : err));
                 throw err;
+            });
+        }
+
+        function testExternalSignals() {
+            var ext = readExternalSettingsFromDom();
+            loading.show();
+            ApiClient.ajax({
+                type: 'POST',
+                url: ApiClient.getUrl('DailyPicks/TestExternal'),
+                data: JSON.stringify(ext),
+                contentType: 'application/json',
+                dataType: 'json'
+            }).then(function (resp) {
+                loading.hide();
+                var lines = [];
+                if (resp && resp.WeatherConfigured) {
+                    lines.push(resp.WeatherSuccess
+                        ? ('天气信号正常：' + resp.WeatherSummary)
+                        : ('天气信号失败：' + (resp.WeatherError || '未知错误')));
+                } else {
+                    lines.push('天气信号：未填写经纬度（已关闭）');
+                }
+                if (resp && resp.TmdbConfigured) {
+                    lines.push(resp.TmdbSuccess
+                        ? ('TMDB 热播正常：获取到 ' + resp.TmdbTrendingCount + ' 部本周热播影视')
+                        : ('TMDB 热播失败：' + (resp.TmdbError || '未知错误')));
+                } else {
+                    lines.push('TMDB 热播：未填写 API Key（已关闭）');
+                }
+                showBanner(lines.join('\n'));
+                toast('环境信号检测完成');
+            }).catch(function (err) {
+                loading.hide();
+                toast('检测请求失败: ' + (err && err.message ? err.message : err));
             });
         }
 
@@ -484,6 +545,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         view.querySelector('#fSelectionMode').addEventListener('change', toggleSmartOptionsVisibility);
         view.querySelector('#llmEnabled').addEventListener('change', toggleLlmBox);
         view.querySelector('#btnTestLlm').addEventListener('click', testLlmConnection);
+        view.querySelector('#btnTestExternal').addEventListener('click', testExternalSignals);
 
         view.querySelector('#btnAddMixedPreset').addEventListener('click', function () {
             openEditor(-1, {
