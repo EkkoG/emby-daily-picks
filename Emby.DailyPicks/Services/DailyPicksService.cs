@@ -31,6 +31,9 @@ namespace Emby.DailyPicks.Services
         public int RemovedCount { get; set; }
         public bool Rotated { get; set; }
         public bool Skipped { get; set; }
+        public bool UsedLlm { get; set; }
+        public string Theme { get; set; } = string.Empty;
+        public string Editorial { get; set; } = string.Empty;
         public string Message { get; set; } = string.Empty;
     }
 
@@ -80,6 +83,21 @@ namespace Emby.DailyPicks.Services
         public DailyPicksHistoryDocument GetHistorySnapshot()
         {
             return CreateHistoryStore().Load();
+        }
+
+        public async Task<LlmCallResult> TestLlmAsync(LlmSettings overrideSettings, CancellationToken cancellationToken)
+        {
+            var settings = overrideSettings ?? Plugin.Instance?.Configuration?.Llm;
+            if (settings == null)
+            {
+                return new LlmCallResult { Success = false, Error = "未提供 LLM 配置" };
+            }
+
+            return await LlmClient.CompleteAsync(
+                settings,
+                "你是一个连通性测试助手。",
+                "请仅回复：OK",
+                cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<List<RuleSyncResult>> RunRulesAsync(
@@ -157,6 +175,7 @@ namespace Emby.DailyPicks.Services
             historyDoc.Rules.TryGetValue(ruleKey, out var prevHistory);
             var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var isPlaylist = string.Equals(rule.OutputType, "Playlist", StringComparison.OrdinalIgnoreCase);
+            var targetCount = Math.Max(1, rule.Count > 0 ? rule.Count : 30);
 
             // Fast-path: if already refreshed today and not forceRotate, verify cached IDs directly without full library scan
             if (!forceRotate &&
@@ -169,7 +188,6 @@ namespace Emby.DailyPicks.Services
                     .Where(id => _libraryManager.GetItemById(id) != null)
                     .ToArray();
 
-                var targetCount = Math.Max(1, rule.Count > 0 ? rule.Count : 30);
                 if (aliveIds.Length >= Math.Min(targetCount, Math.Max(1, prevHistory.TodayItemIds.Count / 2)))
                 {
                     string fastTargetId;
@@ -213,18 +231,32 @@ namespace Emby.DailyPicks.Services
                 }
             }
 
+            var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+            var llmSettings = config.Llm;
+            var wantLlm = rule.UseLlm && LlmClient.IsConfigured(llmSettings);
             var isSmart = string.Equals(rule.SelectionMode, "SmartTaste", StringComparison.OrdinalIgnoreCase);
+
             var candidates = LoadCandidatesForRule(rule);
 
             List<UserInteraction> interactions = null;
             List<CandidateItem> profileContext = null;
-            if (isSmart)
+            if (isSmart || wantLlm)
             {
                 (interactions, profileContext) = LoadSmartInteractions(rule, candidates);
+                PopulateGlobalPlayCounts(candidates, interactions);
+            }
+
+            // When LLM reranking is enabled, recall an expanded SmartTaste pool (60-90 items) first
+            var effectiveRule = rule;
+            if (wantLlm)
+            {
+                var mult = Math.Max(2, Math.Min(4, llmSettings.RecallMultiplier > 0 ? llmSettings.RecallMultiplier : 3));
+                var recallCount = Math.Min(90, Math.Max(Math.Min(60, Math.Max(targetCount, 40)), targetCount * mult));
+                effectiveRule = CloneRuleWithCount(rule, recallCount);
             }
 
             var selection = SelectionEngine.SelectDailyItems(
-                rule,
+                effectiveRule,
                 candidates,
                 prevHistory,
                 todayLocal,
@@ -233,7 +265,77 @@ namespace Emby.DailyPicks.Services
                 profileContextItems: profileContext,
                 interactions: interactions);
 
-            var selectedIds = selection.Selected.Select(x => x.InternalId).ToArray();
+            var finalSelected = selection.Selected;
+            var usedLlm = false;
+            var theme = string.Empty;
+            var editorial = string.Empty;
+            string boxSetOverview = null;
+            string llmNote = string.Empty;
+
+            if (wantLlm && selection.Rotated && selection.Selected.Count > 0)
+            {
+                try
+                {
+                    var tasteSeeds = ExtractTasteSeeds(rule, profileContext, interactions);
+                    var userPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount);
+                    var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, userPrompt, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (llmResp.Success)
+                    {
+                        var curated = LlmCurator.ParseAndValidate(llmResp.Content, rule, selection.Selected, targetCount);
+                        if (curated != null && curated.Selected.Count > 0)
+                        {
+                            finalSelected = curated.Selected;
+                            usedLlm = true;
+                            theme = curated.Theme;
+                            editorial = curated.Editorial;
+                            if (!isPlaylist && rule.WriteBoxSetOverview)
+                            {
+                                boxSetOverview = LlmCurator.FormatBoxSetOverview(
+                                    todayLocal,
+                                    curated.Theme,
+                                    curated.Editorial,
+                                    curated.Selected,
+                                    curated.ReasonsById);
+                            }
+                        }
+                        else
+                        {
+                            llmNote = "（LLM 返回格式无效，已自动回退 SmartTaste）";
+                            _logger.Warn("DailyPicks [{0}]: LLM response could not be parsed; falling back to SmartTaste.", rule.Name);
+                        }
+                    }
+                    else
+                    {
+                        llmNote = $"（LLM 调用失败已自动回退: {llmResp.Error}）";
+                        _logger.Warn("DailyPicks [{0}]: LLM call failed ({1}); falling back to SmartTaste.", rule.Name, llmResp.Error);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    llmNote = $"（LLM 异常已自动回退: {ex.Message}）";
+                    _logger.Warn("DailyPicks [{0}]: LLM exception ({1}); falling back to SmartTaste.", rule.Name, ex.Message);
+                }
+
+                // If LLM failed, trim expanded recall pool back down to exact targetCount
+                if (!usedLlm && finalSelected.Count > targetCount)
+                {
+                    finalSelected = finalSelected.Take(targetCount).ToList();
+                }
+
+                // Rebuild updated history strictly for the final chosen items
+                var finalHistory = RebuildHistoryForFinalSelection(prevHistory, finalSelected, todayLocal, rule.CooldownDays);
+                finalHistory.LastTheme = theme;
+                finalHistory.LastEditorial = editorial;
+                selection.UpdatedHistory = finalHistory;
+            }
+            else if (finalSelected.Count > targetCount)
+            {
+                finalSelected = finalSelected.Take(targetCount).ToList();
+            }
+
+            var selectedIds = finalSelected.Select(x => x.InternalId).ToArray();
 
             string targetId;
             int added;
@@ -245,15 +347,18 @@ namespace Emby.DailyPicks.Services
             }
             else
             {
-                (targetId, added, removed) = await SyncBoxSetAsync(rule, selectedIds).ConfigureAwait(false);
+                (targetId, added, removed) = await SyncBoxSetAsync(rule, selectedIds, boxSetOverview).ConfigureAwait(false);
             }
 
             selection.UpdatedHistory.LastTargetId = targetId ?? string.Empty;
             historyDoc.Rules[ruleKey] = selection.UpdatedHistory;
 
-            var modeTag = isSmart ? "SmartTaste" : (rule.SelectionMode ?? "Balanced");
+            var modeTag = usedLlm
+                ? "SmartTaste+LLM"
+                : (isSmart ? "SmartTaste" : (rule.SelectionMode ?? "Balanced"));
+            var themePart = !string.IsNullOrWhiteSpace(theme) ? $"｜主题「{theme}」" : string.Empty;
             var statusText = selection.Rotated
-                ? $"[{modeTag}] 已轮换精选 {selectedIds.Length} 项（候选池 {selection.EligiblePoolCount}，新增 {added}，移出 {removed}）"
+                ? $"[{modeTag}] 已轮换精选 {selectedIds.Length} 项（候选池 {selection.EligiblePoolCount}，新增 {added}，移出 {removed}）{themePart}{llmNote}"
                 : $"[{modeTag}] 今日已刷新，保持 {selectedIds.Length} 项（新增 {added}，移出 {removed}）";
 
             _logger.Info(
@@ -276,6 +381,9 @@ namespace Emby.DailyPicks.Services
                 RemovedCount = removed,
                 Rotated = selection.Rotated,
                 Skipped = !selection.Rotated && added == 0 && removed == 0,
+                UsedLlm = usedLlm,
+                Theme = theme,
+                Editorial = editorial,
                 Message = statusText,
             };
         }
@@ -504,8 +612,167 @@ namespace Emby.DailyPicks.Services
                 People = people,
                 LeadPerson = people.Count > 0 ? people[0] : string.Empty,
                 DedupKey = BuildDedupKey(item),
+                OverviewSnippet = BuildCleanOverviewSnippet(item.Overview),
                 OverviewLength = item.Overview?.Length ?? 0,
                 IsPlayed = isPlayed,
+            };
+        }
+
+        private static string BuildCleanOverviewSnippet(string rawOverview)
+        {
+            if (string.IsNullOrWhiteSpace(rawOverview))
+            {
+                return string.Empty;
+            }
+
+            var s = rawOverview.Trim();
+            // Strip injected AI review block if present so LLM focuses on the original plot/synopsis
+            const string sep = "\n──────────\n";
+            if (s.StartsWith("【AI影评】", StringComparison.Ordinal))
+            {
+                var idx = s.IndexOf(sep, StringComparison.Ordinal);
+                if (idx >= 0)
+                {
+                    s = s.Substring(idx + sep.Length).Trim();
+                }
+            }
+
+            return s.Length <= 160 ? s : s.Substring(0, 160);
+        }
+
+        private static void PopulateGlobalPlayCounts(List<CandidateItem> candidates, List<UserInteraction> interactions)
+        {
+            if (candidates == null || interactions == null || interactions.Count == 0)
+            {
+                return;
+            }
+
+            var counts = new Dictionary<long, int>();
+            foreach (var x in interactions)
+            {
+                if (x != null && (x.Played || x.PlayCount > 0 || x.IsFavorite))
+                {
+                    counts[x.ItemInternalId] = counts.TryGetValue(x.ItemInternalId, out var c) ? c + 1 : 1;
+                }
+            }
+
+            foreach (var c in candidates)
+            {
+                if (counts.TryGetValue(c.InternalId, out var gp))
+                {
+                    c.GlobalPlayUsers = gp;
+                }
+            }
+        }
+
+        private static List<CandidateItem> ExtractTasteSeeds(
+            PickRule rule,
+            List<CandidateItem> profileContext,
+            List<UserInteraction> interactions)
+        {
+            if (profileContext == null || interactions == null || interactions.Count == 0)
+            {
+                return new List<CandidateItem>();
+            }
+
+            var byId = profileContext.ToDictionary(c => c.InternalId);
+            var singleUser = !string.IsNullOrWhiteSpace(rule.ProfileUserId);
+            var itemWeight = new Dictionary<long, double>();
+
+            foreach (var x in interactions)
+            {
+                if (x == null || !byId.ContainsKey(x.ItemInternalId)) continue;
+                if (singleUser && !string.Equals(x.UserId, rule.ProfileUserId, StringComparison.OrdinalIgnoreCase)) continue;
+                var w = (x.IsFavorite ? 5.0 : 0.0) + (x.PlayCount >= 2 ? 3.0 : (x.Played ? 1.5 : 0.0));
+                if (w > 0)
+                {
+                    itemWeight[x.ItemInternalId] = itemWeight.TryGetValue(x.ItemInternalId, out var cur) ? cur + w : w;
+                }
+            }
+
+            return itemWeight
+                .OrderByDescending(kv => kv.Value)
+                .Take(12)
+                .Select(kv => byId[kv.Key])
+                .ToList();
+        }
+
+        private static PickRule CloneRuleWithCount(PickRule src, int newCount)
+        {
+            return new PickRule
+            {
+                Id = src.Id,
+                Enabled = src.Enabled,
+                Name = src.Name,
+                OutputType = src.OutputType,
+                PlaylistUserId = src.PlaylistUserId,
+                MediaTypes = src.MediaTypes,
+                LibraryIds = src.LibraryIds,
+                MinRating = src.MinRating,
+                MinYear = src.MinYear,
+                MaxYear = src.MaxYear,
+                IncludeGenres = src.IncludeGenres,
+                ExcludeGenres = src.ExcludeGenres,
+                IncludeTags = src.IncludeTags,
+                ExcludeTags = src.ExcludeTags,
+                BoostTags = src.BoostTags,
+                ExcludePlayedForUserId = src.ExcludePlayedForUserId,
+                Count = newCount,
+                CooldownDays = src.CooldownDays,
+                MaxPerLeadPerson = src.MaxPerLeadPerson,
+                SelectionMode = src.SelectionMode,
+                ProfileUserId = src.ProfileUserId,
+                MovieRatioPercent = src.MovieRatioPercent,
+                DiversityStrength = src.DiversityStrength,
+                ExplorationPercent = src.ExplorationPercent,
+                UseLlm = src.UseLlm,
+                CuratorPrompt = src.CuratorPrompt,
+                WriteBoxSetOverview = src.WriteBoxSetOverview,
+                DedupByWork = src.DedupByWork,
+            };
+        }
+
+        private static RuleHistory RebuildHistoryForFinalSelection(
+            RuleHistory prevHistory,
+            List<CandidateItem> finalSelected,
+            DateTime todayLocal,
+            int cooldownDays)
+        {
+            var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var cutoffStr = cooldownDays > 0
+                ? todayLocal.AddDays(-cooldownDays).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                : string.Empty;
+
+            var recent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (cooldownDays > 0 && prevHistory?.RecentKeys != null)
+            {
+                foreach (var kv in prevHistory.RecentKeys)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key) &&
+                        !string.IsNullOrEmpty(kv.Value) &&
+                        string.Compare(kv.Value, cutoffStr, StringComparison.Ordinal) >= 0)
+                    {
+                        recent[kv.Key] = kv.Value;
+                    }
+                }
+            }
+
+            if (cooldownDays > 0 && finalSelected != null)
+            {
+                foreach (var it in finalSelected)
+                {
+                    var key = !string.IsNullOrWhiteSpace(it.DedupKey) ? it.DedupKey : $"id:{it.InternalId}";
+                    recent[key] = todayStr;
+                }
+            }
+
+            return new RuleHistory
+            {
+                LastDate = todayStr,
+                LastUpdatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+                LastTargetId = prevHistory?.LastTargetId ?? string.Empty,
+                TodayItemIds = finalSelected?.Select(x => x.InternalId).ToList() ?? new List<long>(),
+                RecentKeys = recent,
             };
         }
 
@@ -601,7 +868,10 @@ namespace Emby.DailyPicks.Services
             return $"id:{item.InternalId}";
         }
 
-        private async Task<(string TargetId, int Added, int Removed)> SyncBoxSetAsync(PickRule rule, long[] wantIds)
+        private async Task<(string TargetId, int Added, int Removed)> SyncBoxSetAsync(
+            PickRule rule,
+            long[] wantIds,
+            string overviewText = null)
         {
             var existing = FindBoxSetByName(rule.Name);
             if (existing == null)
@@ -617,6 +887,11 @@ namespace Emby.DailyPicks.Services
                     ItemIdList = wantIds,
                     IsLocked = false,
                 }).ConfigureAwait(false);
+
+                if (!string.IsNullOrWhiteSpace(overviewText))
+                {
+                    UpdateBoxSetOverviewSafe(created, overviewText);
+                }
 
                 return (created.InternalId.ToString(CultureInfo.InvariantCulture), wantIds.Length, 0);
             }
@@ -643,7 +918,33 @@ namespace Emby.DailyPicks.Services
                 await _collectionManager.AddToCollection(existing.InternalId, toAdd).ConfigureAwait(false);
             }
 
+            if (!string.IsNullOrWhiteSpace(overviewText))
+            {
+                UpdateBoxSetOverviewSafe(existing, overviewText);
+            }
+
             return (existing.InternalId.ToString(CultureInfo.InvariantCulture), toAdd.Length, toRemove.Length);
+        }
+
+        private void UpdateBoxSetOverviewSafe(BoxSet boxSet, string overviewText)
+        {
+            if (boxSet == null || string.IsNullOrWhiteSpace(overviewText))
+            {
+                return;
+            }
+
+            try
+            {
+                if (!string.Equals(boxSet.Overview, overviewText, StringComparison.Ordinal))
+                {
+                    boxSet.Overview = overviewText;
+                    _libraryManager.UpdateItem(boxSet, boxSet.GetParent(), ItemUpdateType.MetadataEdit);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn("DailyPicks: failed to update BoxSet overview for '{0}': {1}", boxSet.Name, ex.Message);
+            }
         }
 
         private async Task<(string TargetId, int Added, int Removed)> SyncPlaylistAsync(

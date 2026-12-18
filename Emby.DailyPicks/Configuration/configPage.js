@@ -23,9 +23,52 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
     }
 
     return function (view) {
-        var currentConfig = { Rules: [] };
+        var currentConfig = { Llm: {}, Rules: [] };
         var serverStatus = { Libraries: [], Users: [], RuleStatuses: [] };
         var editingIndex = -1;
+
+        function ensureLlmDefaults(cfg) {
+            if (!cfg.Llm || typeof cfg.Llm !== 'object') {
+                cfg.Llm = {};
+            }
+            if (cfg.Llm.Enabled == null) cfg.Llm.Enabled = false;
+            if (!cfg.Llm.ApiBaseUrl) cfg.Llm.ApiBaseUrl = '';
+            if (!cfg.Llm.ApiKey) cfg.Llm.ApiKey = '';
+            if (!cfg.Llm.Model) cfg.Llm.Model = 'gpt-4o-mini';
+            if (!cfg.Llm.ApiStyle) cfg.Llm.ApiStyle = 'auto';
+            if (!cfg.Llm.TimeoutSeconds) cfg.Llm.TimeoutSeconds = 90;
+            if (!cfg.Llm.RecallMultiplier) cfg.Llm.RecallMultiplier = 3;
+        }
+
+        function renderLlmSettings() {
+            ensureLlmDefaults(currentConfig);
+            var llm = currentConfig.Llm;
+            view.querySelector('#llmEnabled').checked = !!llm.Enabled;
+            view.querySelector('#llmBaseUrl').value = llm.ApiBaseUrl || '';
+            view.querySelector('#llmApiKey').value = llm.ApiKey || '';
+            view.querySelector('#llmModel').value = llm.Model || 'gpt-4o-mini';
+            view.querySelector('#llmApiStyle').value = llm.ApiStyle || 'auto';
+            view.querySelector('#llmTimeout').value = llm.TimeoutSeconds || 90;
+            view.querySelector('#llmRecallMult').value = llm.RecallMultiplier || 3;
+            toggleLlmBox();
+        }
+
+        function readLlmSettingsFromDom() {
+            return {
+                Enabled: !!view.querySelector('#llmEnabled').checked,
+                ApiBaseUrl: (view.querySelector('#llmBaseUrl').value || '').trim(),
+                ApiKey: (view.querySelector('#llmApiKey').value || '').trim(),
+                Model: (view.querySelector('#llmModel').value || 'gpt-4o-mini').trim(),
+                ApiStyle: view.querySelector('#llmApiStyle').value || 'auto',
+                TimeoutSeconds: Math.max(15, Math.min(180, parseInt(view.querySelector('#llmTimeout').value, 10) || 90)),
+                RecallMultiplier: Math.max(2, Math.min(4, parseInt(view.querySelector('#llmRecallMult').value, 10) || 3))
+            };
+        }
+
+        function toggleLlmBox() {
+            var enabled = !!view.querySelector('#llmEnabled').checked;
+            view.querySelector('#llmFieldsBox').style.opacity = enabled ? '1' : '0.55';
+        }
 
         function statusByRuleId(id) {
             var list = serverStatus.RuleStatuses || [];
@@ -129,11 +172,14 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     ? ('上次刷新: ' + st.LastDate + '（当前 ' + st.CurrentCount + ' 项 / 冷却记录 ' + st.CooldownTrackedCount + ' 项）')
                     : '尚未执行过刷新';
                 var filters = [];
-                filters.push('算法:' + (r.SelectionMode || 'SmartTaste'));
+                filters.push('算法:' + (r.SelectionMode || 'SmartTaste') + (r.UseLlm ? '+LLM' : ''));
                 if (Number(r.MinRating) > 0) filters.push('评分≥' + r.MinRating);
                 if (r.MediaTypes === 'Both' && Number(r.MovieRatioPercent) > 0) filters.push('电影' + r.MovieRatioPercent + '%');
                 if (Number(r.MinYear) > 0 || Number(r.MaxYear) > 0) filters.push('年份 ' + (r.MinYear || '') + '~' + (r.MaxYear || ''));
                 if (r.BoostTags) filters.push('加权: ' + r.BoostTags);
+                var themeLine = (st && st.LastTheme)
+                    ? ('<br/><span style="color:#67d65e;">今日主题「' + escapeHtml(st.LastTheme) + '」</span>' + (st.LastEditorial ? (' — ' + escapeHtml(st.LastEditorial.slice(0, 90)) + (st.LastEditorial.length > 90 ? '…' : '')) : ''))
+                    : '';
 
                 return '<div class="dp-rule-row' + (r.Enabled ? '' : ' dp-disabled') + '" data-idx="' + idx + '">' +
                     '<div>' +
@@ -145,7 +191,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                         '</div>' +
                         '<div class="dp-rule-meta">' +
                             '来源: ' + escapeHtml(libNames) + (filters.length ? ' ｜ ' + escapeHtml(filters.join(' · ')) : '') +
-                            '<br/>' + escapeHtml(lastInfo) +
+                            '<br/>' + escapeHtml(lastInfo) + themeLine +
                         '</div>' +
                     '</div>' +
                     '<div class="dp-actions">' +
@@ -251,6 +297,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fMovieRatio').value = r.MovieRatioPercent != null ? r.MovieRatioPercent : 50;
             view.querySelector('#fDiversity').value = r.DiversityStrength != null ? r.DiversityStrength : 0.35;
             view.querySelector('#fExplorePct').value = r.ExplorationPercent != null ? r.ExplorationPercent : 25;
+            view.querySelector('#fUseLlm').checked = !!r.UseLlm;
+            view.querySelector('#fWriteOverview').checked = r.WriteBoxSetOverview !== false;
+            view.querySelector('#fCuratorPrompt').value = r.CuratorPrompt || '';
             view.querySelector('#fEnabled').checked = r.Enabled !== false;
             view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
 
@@ -309,6 +358,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 MovieRatioPercent: Math.max(0, Math.min(100, parseInt(view.querySelector('#fMovieRatio').value, 10) || 0)),
                 DiversityStrength: Math.max(0, Math.min(0.8, parseFloat(view.querySelector('#fDiversity').value) || 0)),
                 ExplorationPercent: Math.max(0, Math.min(60, parseInt(view.querySelector('#fExplorePct').value, 10) || 0)),
+                UseLlm: !!view.querySelector('#fUseLlm').checked,
+                WriteBoxSetOverview: !!view.querySelector('#fWriteOverview').checked,
+                CuratorPrompt: (view.querySelector('#fCuratorPrompt').value || '').trim(),
                 DedupByWork: !!view.querySelector('#fDedupByWork').checked
             };
         }
@@ -321,12 +373,14 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     return { Libraries: [], Users: [], RuleStatuses: [] };
                 })
             ]).then(function (arr) {
-                currentConfig = arr[0] || { Rules: [] };
+                currentConfig = arr[0] || { Llm: {}, Rules: [] };
                 if (!Array.isArray(currentConfig.Rules)) {
                     currentConfig.Rules = [];
                 }
+                ensureLlmDefaults(currentConfig);
                 serverStatus = arr[1] || { Libraries: [], Users: [], RuleStatuses: [] };
                 populateUserSelects();
+                renderLlmSettings();
                 renderRulesList();
                 loading.hide();
             }).catch(function (err) {
@@ -336,6 +390,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         }
 
         function saveConfig() {
+            currentConfig.Llm = readLlmSettingsFromDom();
             loading.show();
             return ApiClient.updatePluginConfiguration(PLUGIN_ID, currentConfig).then(function (res) {
                 loading.hide();
@@ -345,6 +400,40 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 loading.hide();
                 toast('保存失败: ' + (err && err.message ? err.message : err));
                 throw err;
+            });
+        }
+
+        function testLlmConnection() {
+            var llm = readLlmSettingsFromDom();
+            if (!llm.ApiBaseUrl || !llm.ApiKey) {
+                toast('请先填写 API Base URL 和 API Key');
+                return;
+            }
+            loading.show();
+            ApiClient.ajax({
+                type: 'POST',
+                url: ApiClient.getUrl('DailyPicks/TestLlm'),
+                data: JSON.stringify({
+                    ApiBaseUrl: llm.ApiBaseUrl,
+                    ApiKey: llm.ApiKey,
+                    Model: llm.Model,
+                    ApiStyle: llm.ApiStyle,
+                    TimeoutSeconds: Math.min(llm.TimeoutSeconds || 30, 30)
+                }),
+                contentType: 'application/json',
+                dataType: 'json'
+            }).then(function (resp) {
+                loading.hide();
+                if (resp && resp.Success) {
+                    showBanner('LLM 连通性测试成功！\n接口: ' + resp.EndpointUsed + '\n回复: ' + resp.Reply);
+                    toast('LLM 连接成功');
+                } else {
+                    showBanner('LLM 连接失败：' + (resp && resp.Error ? resp.Error : '未知错误'));
+                    toast('LLM 连接失败');
+                }
+            }).catch(function (err) {
+                loading.hide();
+                toast('测试请求失败: ' + (err && err.message ? err.message : err));
             });
         }
 
@@ -381,6 +470,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
         view.querySelector('#fOutputType').addEventListener('change', togglePlaylistUserVisibility);
         view.querySelector('#fSelectionMode').addEventListener('change', toggleSmartOptionsVisibility);
+        view.querySelector('#llmEnabled').addEventListener('change', toggleLlmBox);
+        view.querySelector('#btnTestLlm').addEventListener('click', testLlmConnection);
 
         view.querySelector('#btnAddMixedPreset').addEventListener('click', function () {
             openEditor(-1, {

@@ -6,7 +6,36 @@ namespace Emby.DailyPicks.Configuration
 {
     public class PluginConfiguration : BasePluginConfiguration
     {
+        public LlmSettings Llm { get; set; } = new LlmSettings();
+
         public List<PickRule> Rules { get; set; } = new List<PickRule>();
+    }
+
+    public class LlmSettings
+    {
+        public bool Enabled { get; set; } = false;
+
+        /// <summary>
+        /// OpenAI-compatible base URL, e.g. "https://api.openai.com", "https://api.deepseek.com",
+        /// "http://10.10.0.11:8080", or a full /v1/chat/completions or /v1/responses URL.
+        /// </summary>
+        public string ApiBaseUrl { get; set; } = string.Empty;
+
+        public string ApiKey { get; set; } = string.Empty;
+
+        public string Model { get; set; } = "gpt-4o-mini";
+
+        /// <summary>
+        /// "auto" (auto-detect / fallback between chat/completions and responses), "chat", or "responses".
+        /// </summary>
+        public string ApiStyle { get; set; } = "auto";
+
+        public int TimeoutSeconds { get; set; } = 90;
+
+        /// <summary>
+        /// SmartTaste recall multiplier before LLM reranking (e.g. 3 -> recall up to 90 candidates for 30 picks).
+        /// </summary>
+        public int RecallMultiplier { get; set; } = 3;
     }
 
     public class PickRule
@@ -127,6 +156,21 @@ namespace Emby.DailyPicks.Configuration
         /// Percentage of slots (0-60) reserved for high-rated low-play / novel hidden gem exploration.
         /// </summary>
         public int ExplorationPercent { get; set; } = 25;
+
+        /// <summary>
+        /// Enable LLM semantic reranking and daily editorial blurb for this rule (requires global LLM settings).
+        /// </summary>
+        public bool UseLlm { get; set; } = false;
+
+        /// <summary>
+        /// Optional natural-language curation instruction for LLM (e.g. tone, vibe, exclusions).
+        /// </summary>
+        public string CuratorPrompt { get; set; } = string.Empty;
+
+        /// <summary>
+        /// When OutputType == BoxSet and UseLlm == true, write today's LLM theme &amp; editorial blurb into BoxSet.Overview.
+        /// </summary>
+        public bool WriteBoxSetOverview { get; set; } = true;
 
         /// <summary>
         /// Deduplicate multiple versions of the same movie/series by ProviderId or normalized title.

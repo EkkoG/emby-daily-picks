@@ -258,5 +258,56 @@ namespace Emby.DailyPicks.Tests
             Assert.Contains(res.Selected, x => x.InternalId == 2); // Interstellar via TF-IDF taste
             Assert.Contains(res.Selected, x => x.InternalId == 3); // Parasite via multi-user CF!
         }
+
+        [Fact]
+        public void LlmCurator_Rejects_Hallucinated_Ids_Enforces_Ratio_And_Formats_Overview()
+        {
+            var recalled = new List<CandidateItem>
+            {
+                new CandidateItem { InternalId = 101, Name = "教父", MediaType = "Movie", CommunityRating = 9.2, ProductionYear = 1972, LeadPerson = "Brando" },
+                new CandidateItem { InternalId = 102, Name = "蝙蝠侠：黑暗骑士", MediaType = "Movie", CommunityRating = 9.1, ProductionYear = 2008, LeadPerson = "Bale" },
+                new CandidateItem { InternalId = 201, Name = "琅琊榜", MediaType = "Series", CommunityRating = 8.9, ProductionYear = 2015, LeadPerson = "胡歌" },
+                new CandidateItem { InternalId = 202, Name = "是，大臣", MediaType = "Series", CommunityRating = 8.3, ProductionYear = 1980, LeadPerson = "Eddington" },
+            };
+
+            var rule = new PickRule
+            {
+                Name = "今日推荐",
+                MediaTypes = "Both",
+                MovieRatioPercent = 50,
+                Count = 4,
+                MaxPerLeadPerson = 1,
+                UseLlm = true,
+            };
+
+            // LLM response wrapped in markdown fence + includes a hallucinated ID (999999) + misses 1 series
+            var fakeLlmOutput = @"```json
+{
+  ""theme"": ""权谋与秩序的博弈"",
+  ""editorial"": ""今日为你精选两部影史经典与两部高口碑神剧，在暗流涌动的权力与人性抉择中感受叙事张力。"",
+  ""picks"": [
+    {""id"": 999999, ""reason"": ""幻觉片名应当被丢弃""},
+    {""id"": 101, ""reason"": ""黑帮史诗巅峰，沉稳叙事与配乐极具质感""},
+    {""id"": 201, ""reason"": ""权谋群像标杆，伏笔克制而回味悠长""},
+    {""id"": 102, ""reason"": ""暗黑英雄片天花板，正邪博弈张力拉满""}
+  ]
+}
+```";
+
+            var outcome = LlmCurator.ParseAndValidate(fakeLlmOutput, rule, recalled, targetCount: 4);
+
+            Assert.NotNull(outcome);
+            Assert.True(outcome.UsedLlm);
+            Assert.Equal("权谋与秩序的博弈", outcome.Theme);
+            Assert.Equal(4, outcome.Selected.Count);
+            Assert.DoesNotContain(outcome.Selected, x => x.InternalId == 999999);
+            Assert.Equal(2, outcome.Selected.Count(x => x.MediaType == "Movie"));
+            Assert.Equal(2, outcome.Selected.Count(x => x.MediaType == "Series"));
+            Assert.Contains(outcome.Selected, x => x.InternalId == 202); // Auto-backfilled from SmartTaste recall!
+
+            var ov = LlmCurator.FormatBoxSetOverview(new DateTime(2026, 12, 18), outcome.Theme, outcome.Editorial, outcome.Selected, outcome.ReasonsById);
+            Assert.Contains("权谋与秩序的博弈", ov);
+            Assert.Contains("《教父》", ov);
+        }
     }
 }

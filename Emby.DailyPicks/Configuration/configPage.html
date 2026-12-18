@@ -42,6 +42,48 @@
             <div id="dpResultBanner" class="dp-banner"></div>
 
             <div class="dp-card">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+                    <div>
+                        <strong>LLM 语义策展设置（可选，全局共享）</strong>
+                        <div class="dp-muted">支持任意 OpenAI 兼容接口（OpenAI / DeepSeek / Ollama / 本地网关等），未开启或超时将自动回退纯 SmartTaste 算法。</div>
+                    </div>
+                    <div class="dp-actions">
+                        <button is="emby-button" type="button" class="raised" id="btnTestLlm">测试 LLM 连通性</button>
+                    </div>
+                </div>
+                <div style="margin-bottom:10px;">
+                    <label class="checkboxContainer">
+                        <input is="emby-checkbox" type="checkbox" id="llmEnabled" />
+                        <span>启用全局 LLM 语义精排与每日导语</span>
+                    </label>
+                </div>
+                <div id="llmFieldsBox" class="dp-grid">
+                    <div class="inputContainer">
+                        <input is="emby-input" id="llmBaseUrl" type="text" label="API Base URL" placeholder="如 https://api.openai.com 或 http://10.10.0.11:8080" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="llmApiKey" type="password" label="API Key" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="llmModel" type="text" label="模型名称 (Model)" placeholder="如 gpt-4o-mini / deepseek-chat" />
+                    </div>
+                    <div class="selectContainer">
+                        <select is="emby-select" id="llmApiStyle" label="接口协议">
+                            <option value="auto">自动兼容（优先 Chat Completions，自动回退 Responses API）</option>
+                            <option value="chat">OpenAI Chat Completions (/v1/chat/completions)</option>
+                            <option value="responses">OpenAI Responses API (/v1/responses)</option>
+                        </select>
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="llmTimeout" type="number" min="15" max="180" label="超时秒数（默认 90）" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="llmRecallMult" type="number" min="2" max="4" label="粗召回倍数（默认 3，最多 90 候选交给 LLM 精排）" />
+                    </div>
+                </div>
+            </div>
+
+            <div class="dp-card">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
                     <strong>已配置的精选规则</strong>
                     <div class="dp-actions">
@@ -156,6 +198,22 @@
                     </div>
                     <div class="inputContainer">
                         <input is="emby-input" id="fExplorePct" type="number" min="0" max="60" label="冷门遗珠 / 探索槽位 %（默认 25%）" />
+                    </div>
+                </div>
+
+                <div style="margin: 10px 0; padding: 10px 12px; border-radius: 6px; background: rgba(59,130,246,0.08); border: 1px solid rgba(59,130,246,0.22);">
+                    <div style="display:flex; flex-wrap:wrap; gap:18px; margin-bottom:10px;">
+                        <label class="checkboxContainer" style="margin:0;">
+                            <input is="emby-checkbox" type="checkbox" id="fUseLlm" />
+                            <span>启用 LLM 语义精排与今日策展导语（需开启上方全局 LLM）</span>
+                        </label>
+                        <label class="checkboxContainer" style="margin:0;">
+                            <input is="emby-checkbox" type="checkbox" id="fWriteOverview" />
+                            <span>将今日微主题与专栏导语写入合集简介 (BoxSet Overview)</span>
+                        </label>
+                    </div>
+                    <div class="inputContainer" style="margin-bottom:0;">
+                        <input is="emby-input" id="fCuratorPrompt" type="text" label="自然语言策展指令 / 今日调性偏好（可选）" placeholder="如：偏成人向高口碑电影与剧集，喜欢反转悬疑、科幻、黑色幽默与年代质感，避开低龄少儿动画" />
                     </div>
                 </div>
 

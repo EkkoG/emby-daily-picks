@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Emby.DailyPicks.Configuration;
 using Emby.DailyPicks.Services;
 using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Library;
@@ -29,6 +30,25 @@ namespace Emby.DailyPicks.Api
         public bool ForceRotate { get; set; }
     }
 
+    [Route("/DailyPicks/TestLlm", "POST", Summary = "Test OpenAI-compatible LLM endpoint connectivity")]
+    [Authenticated(Roles = "Admin")]
+    public class TestLlmRequest : IReturn<TestLlmResponse>
+    {
+        public string ApiBaseUrl { get; set; }
+        public string ApiKey { get; set; }
+        public string Model { get; set; }
+        public string ApiStyle { get; set; }
+        public int TimeoutSeconds { get; set; }
+    }
+
+    public class TestLlmResponse
+    {
+        public bool Success { get; set; }
+        public string EndpointUsed { get; set; }
+        public string Reply { get; set; }
+        public string Error { get; set; }
+    }
+
     public class LibraryOptionDto
     {
         public string Id { get; set; }
@@ -48,6 +68,8 @@ namespace Emby.DailyPicks.Api
         public string LastDate { get; set; }
         public string LastUpdatedUtc { get; set; }
         public string LastTargetId { get; set; }
+        public string LastTheme { get; set; }
+        public string LastEditorial { get; set; }
         public int CurrentCount { get; set; }
         public int CooldownTrackedCount { get; set; }
     }
@@ -142,6 +164,8 @@ namespace Emby.DailyPicks.Api
                     LastDate = h?.LastDate ?? string.Empty,
                     LastUpdatedUtc = h?.LastUpdatedUtc ?? string.Empty,
                     LastTargetId = h?.LastTargetId ?? string.Empty,
+                    LastTheme = h?.LastTheme ?? string.Empty,
+                    LastEditorial = h?.LastEditorial ?? string.Empty,
                     CurrentCount = h?.TodayItemIds?.Count ?? 0,
                     CooldownTrackedCount = h?.RecentKeys?.Count ?? 0,
                 });
@@ -150,12 +174,38 @@ namespace Emby.DailyPicks.Api
             return resp;
         }
 
-        public Task<RunDailyPicksResponse> Post(RunDailyPicksRequest request)
+        public Task<object> Post(RunDailyPicksRequest request)
         {
             return RunInternalAsync(request);
         }
 
-        private async Task<RunDailyPicksResponse> RunInternalAsync(RunDailyPicksRequest request)
+        public Task<object> Post(TestLlmRequest request)
+        {
+            return TestLlmInternalAsync(request);
+        }
+
+        private async Task<object> TestLlmInternalAsync(TestLlmRequest request)
+        {
+            var settings = new LlmSettings
+            {
+                Enabled = true,
+                ApiBaseUrl = request?.ApiBaseUrl ?? string.Empty,
+                ApiKey = request?.ApiKey ?? string.Empty,
+                Model = request?.Model ?? string.Empty,
+                ApiStyle = string.IsNullOrWhiteSpace(request?.ApiStyle) ? "auto" : request.ApiStyle,
+                TimeoutSeconds = request != null && request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 30,
+            };
+            var res = await _service.TestLlmAsync(settings, CancellationToken.None).ConfigureAwait(false);
+            return new TestLlmResponse
+            {
+                Success = res.Success,
+                EndpointUsed = res.EndpointUsed,
+                Reply = res.Content,
+                Error = res.Error,
+            };
+        }
+
+        private async Task<object> RunInternalAsync(RunDailyPicksRequest request)
         {
             var results = await _service.RunRulesAsync(
                 request?.RuleId,

@@ -23,6 +23,7 @@ namespace Emby.DailyPicks.Engine
         public List<string> People { get; set; } = new List<string>();
         public string LeadPerson { get; set; } = string.Empty;
         public string DedupKey { get; set; } = string.Empty;
+        public string OverviewSnippet { get; set; } = string.Empty;
         public int OverviewLength { get; set; }
         public int GlobalPlayUsers { get; set; }
         public bool IsPlayed { get; set; }
@@ -33,6 +34,8 @@ namespace Emby.DailyPicks.Engine
         public string LastDate { get; set; } = string.Empty;
         public string LastUpdatedUtc { get; set; } = string.Empty;
         public string LastTargetId { get; set; } = string.Empty;
+        public string LastTheme { get; set; } = string.Empty;
+        public string LastEditorial { get; set; } = string.Empty;
         public List<long> TodayItemIds { get; set; } = new List<long>();
         public Dictionary<string, string> RecentKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
@@ -589,6 +592,8 @@ namespace Emby.DailyPicks.Engine
                 LastDate = src.LastDate ?? string.Empty,
                 LastUpdatedUtc = src.LastUpdatedUtc ?? string.Empty,
                 LastTargetId = src.LastTargetId ?? string.Empty,
+                LastTheme = src.LastTheme ?? string.Empty,
+                LastEditorial = src.LastEditorial ?? string.Empty,
                 TodayItemIds = src.TodayItemIds != null ? new List<long>(src.TodayItemIds) : new List<long>(),
                 RecentKeys = src.RecentKeys != null
                     ? new Dictionary<string, string>(src.RecentKeys, StringComparer.OrdinalIgnoreCase)
