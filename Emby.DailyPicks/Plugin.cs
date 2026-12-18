@@ -30,6 +30,9 @@ namespace Emby.DailyPicks
         public string HistoryFilePath =>
             Path.Combine(ApplicationPaths.PluginConfigurationsPath, "Emby.DailyPicks.history.json");
 
+        public string EmbyCachePath =>
+            ApplicationPaths?.CachePath ?? string.Empty;
+
         public Stream GetThumbImage()
         {
             var type = GetType();

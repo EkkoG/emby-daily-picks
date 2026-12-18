@@ -31,6 +31,10 @@ namespace Emby.DailyPicks.Engine
         public string TmdbKey { get; set; } = string.Empty; // "Movie:123" or "Series:456"
         public double? CommunityRating { get; set; }
         public double? CriticRating { get; set; }
+        public int? VoteCount { get; set; }
+        public bool HasReviewCorroboration { get; set; }
+        public double? EffectiveRating { get; set; }
+        public bool IsLowVoteOutlier { get; set; }
         public int? ProductionYear { get; set; }
         public DateTime? PremiereDateUtc { get; set; }
         public DateTime? DateCreatedUtc { get; set; }
@@ -426,9 +430,18 @@ namespace Emby.DailyPicks.Engine
             int maxPerLead,
             Random rng)
         {
-            // Small daily jitter (+/- 0.25) so ties rotate naturally while keeping top-rated items on top
+            var ratedVals = pool.Where(c => c.CommunityRating.HasValue).Select(c => c.CommunityRating.Value).ToList();
+            var poolMean = ratedVals.Count > 0 ? ratedVals.Average() : 7.5;
+
+            // Small daily jitter (+/- 0.25) so ties rotate naturally while keeping Bayesian top-rated items on top
             var ranked = pool
-                .Select(c => (Score: ComputeItemQualityScore(c, boostTags) + (rng.NextDouble() * 0.5 - 0.25), Item: c))
+                .Select(c =>
+                {
+                    var eff = SmartRecommender.ComputeBayesianRating(c, poolMean);
+                    c.EffectiveRating = eff;
+                    var score = ComputeItemQualityScore(c, boostTags, eff) + (rng.NextDouble() * 0.5 - 0.25);
+                    return (Score: score, Item: c);
+                })
                 .OrderByDescending(x => x.Score)
                 .Select(x => x.Item)
                 .ToList();
@@ -585,9 +598,9 @@ namespace Emby.DailyPicks.Engine
             return picked;
         }
 
-        private static double ComputeItemQualityScore(CandidateItem it, HashSet<string> boostTags)
+        private static double ComputeItemQualityScore(CandidateItem it, HashSet<string> boostTags, double? overrideRating = null)
         {
-            var score = it.CommunityRating ?? 0.0;
+            var score = overrideRating ?? it.EffectiveRating ?? it.CommunityRating ?? 0.0;
             if (boostTags != null && boostTags.Count > 0 && it.Tags != null)
             {
                 var hits = it.Tags.Count(t => boostTags.Contains(t));

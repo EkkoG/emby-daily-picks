@@ -178,13 +178,32 @@ namespace Emby.DailyPicks.Engine
             }
 
             // 5. Score every candidate in activePool across all dimensions
-            var ratingValues = activePool.Where(c => c.CommunityRating.HasValue).Select(c => c.CommunityRating.Value).OrderBy(v => v).ToList();
-            var meanRating = ratingValues.Count > 0 ? ratingValues.Average() : 7.5;
-            var minR = ratingValues.Count > 0 ? ratingValues[0] : 5.0;
-            var maxR = ratingValues.Count > 0 ? Math.Max(ratingValues[ratingValues.Count - 1], minR + 0.5) : 10.0;
-            var topFivePctRating = ratingValues.Count >= 10
-                ? Math.Max(8.0, ratingValues[Math.Min(ratingValues.Count - 1, (int)(ratingValues.Count * 0.92))])
-                : (ratingValues.Count > 0 ? Math.Max(8.0, ratingValues[ratingValues.Count - 1] - 0.1) : 8.5);
+            // Pre-compute Bayesian effective rating (vote-count shrinkage + uncorroborated extreme-score guard)
+            var rawRatingValues = activePool.Where(c => c.CommunityRating.HasValue).Select(c => c.CommunityRating.Value).ToList();
+            var meanRating = rawRatingValues.Count > 0 ? rawRatingValues.Average() : 7.5;
+
+            var effRatingsById = new Dictionary<long, double>(activePool.Count);
+            var effRatingList = new List<double>(activePool.Count);
+            foreach (var it in activePool)
+            {
+                var playsPre = Math.Max(it.GlobalPlayUsers, globalPlayUsers.TryGetValue(it.InternalId, out var psp) ? psp.Count : 0);
+                var favsPre = Math.Max(it.GlobalFavoriteUsers, globalFavUsers.TryGetValue(it.InternalId, out var fsp) ? fsp.Count : 0);
+                it.GlobalPlayUsers = playsPre;
+                it.GlobalFavoriteUsers = favsPre;
+
+                var eff = ComputeBayesianRating(it, meanRating, out var isLowVoteOutlier);
+                it.EffectiveRating = eff;
+                it.IsLowVoteOutlier = isLowVoteOutlier;
+                effRatingsById[it.InternalId] = eff;
+                effRatingList.Add(eff);
+            }
+
+            effRatingList.Sort();
+            var minR = effRatingList.Count > 0 ? effRatingList[0] : 5.0;
+            var maxR = effRatingList.Count > 0 ? Math.Max(effRatingList[effRatingList.Count - 1], minR + 0.5) : 10.0;
+            var topFivePctRating = effRatingList.Count >= 10
+                ? Math.Max(8.0, effRatingList[Math.Min(effRatingList.Count - 1, (int)(effRatingList.Count * 0.92))])
+                : (effRatingList.Count > 0 ? Math.Max(8.0, effRatingList[effRatingList.Count - 1] - 0.1) : 8.5);
             var dustyCutoff = todayUtc.AddDays(-180);
             var weather = externalContext?.Weather;
             var tmdbTrending = externalContext?.TmdbTrendingKeys;
@@ -200,22 +219,13 @@ namespace Emby.DailyPicks.Engine
                 var seasonalSim = (hasSeasonalMemory && vec != null) ? Dot(vec, seasonalMemoryVec) : 0.0;
                 var cf = cfScores.TryGetValue(item.InternalId, out var cfs) ? cfs : 0.0;
 
-                var plays = Math.Max(item.GlobalPlayUsers, globalPlayUsers.TryGetValue(item.InternalId, out var pset) ? pset.Count : 0);
-                var favs = Math.Max(item.GlobalFavoriteUsers, globalFavUsers.TryGetValue(item.InternalId, out var fset) ? fset.Count : 0);
+                var plays = item.GlobalPlayUsers;
+                var favs = item.GlobalFavoriteUsers;
                 var peerBuzz = Math.Max(item.RecentPeerPlayUsers, recentPeerUsers.TryGetValue(item.InternalId, out var rset) ? rset.Count : 0);
-
-                item.GlobalPlayUsers = plays;
-                item.GlobalFavoriteUsers = favs;
                 item.RecentPeerPlayUsers = peerBuzz;
 
-                // Quality score [0, 1]: rating + critic + boost tags + AV quality spec
-                var effRating = item.CommunityRating ?? meanRating;
-                if (item.CriticRating.HasValue && item.CriticRating.Value > 0)
-                {
-                    var critic10 = item.CriticRating.Value > 10.0 ? item.CriticRating.Value / 10.0 : item.CriticRating.Value;
-                    effRating = effRating * 0.78 + critic10 * 0.22;
-                }
-
+                // Quality score [0, 1]: Bayesian vote-weighted rating + boost tags + AV quality spec
+                var effRating = effRatingsById[item.InternalId];
                 var normRating = Clamp01((effRating - minR) / (maxR - minR));
                 var boostBonus = 0.0;
                 if (boostTags != null && boostTags.Count > 0 && item.Tags != null)
@@ -354,8 +364,8 @@ namespace Emby.DailyPicks.Engine
                         }
                     }
 
-                    // v5.0 Dim 5: Anti-Bubble Wildcard (Top-tier masterpiece in a genre/region/decade user has NEVER watched)
-                    if (hasHistoryForWildcard && !item.IsFranchiseSpoiler && item.CommunityRating.HasValue && item.CommunityRating.Value >= topFivePctRating)
+                    // v5.0 Dim 5: Anti-Bubble Wildcard (Top-tier Bayesian masterpiece in a genre/region/decade user has NEVER watched)
+                    if (hasHistoryForWildcard && !item.IsFranchiseSpoiler && !item.IsLowVoteOutlier && effRating >= topFivePctRating)
                     {
                         var wildcardReason = DetectAntiBubbleReason(item, seenGenres, seenRegions, seenDecades);
                         if (!string.IsNullOrEmpty(wildcardReason))
@@ -1058,6 +1068,73 @@ namespace Emby.DailyPicks.Engine
             }
 
             return string.Empty;
+        }
+
+        public static double ComputeBayesianRating(CandidateItem item, double poolMeanRating, double m = 50.0)
+        {
+            return ComputeBayesianRating(item, poolMeanRating, out _, m);
+        }
+
+        /// <summary>
+        /// Three-layer Bayesian weighted rating &amp; small-sample outlier protection:
+        /// 1) When true VoteCount is known (from Emby TMDB cache or NFO &lt;votes&gt;), apply IMDB Bayesian shrinkage:
+        ///    R_eff = (v / (v + m)) * R + (m / (v + m)) * C
+        /// 2) When VoteCount is unavailable, use CriticRating / review corroboration / local play consensus as confidence proof.
+        /// 3) Uncorroborated extreme ratings (&gt;= 9.4, especially exact 10.0) are shrunk conservatively toward pool mean
+        ///    so 1-2 vote 10.0 outliers never outrank verified classics.
+        /// </summary>
+        public static double ComputeBayesianRating(CandidateItem item, double poolMeanRating, out bool isLowVoteOutlier, double m = 50.0)
+        {
+            isLowVoteOutlier = false;
+            if (item == null) return poolMeanRating;
+
+            var raw = item.CommunityRating ?? poolMeanRating;
+            var priorMean = Math.Min(poolMeanRating, 7.6);
+            var hasCritic = item.CriticRating.HasValue && item.CriticRating.Value > 0;
+            var critic10 = hasCritic
+                ? (item.CriticRating.Value > 10.0 ? item.CriticRating.Value / 10.0 : item.CriticRating.Value)
+                : 0.0;
+            var corroborated = hasCritic || item.HasReviewCorroboration || item.GlobalPlayUsers >= 2 || item.GlobalFavoriteUsers >= 1;
+
+            double eff;
+            if (item.VoteCount.HasValue && item.VoteCount.Value >= 0)
+            {
+                var v = (double)item.VoteCount.Value;
+                eff = (v / (v + m)) * raw + (m / (v + m)) * priorMean;
+                if (v < 25 && raw >= 9.0 && !corroborated)
+                {
+                    isLowVoteOutlier = true;
+                }
+
+                if (hasCritic)
+                {
+                    eff = eff * 0.80 + critic10 * 0.20;
+                }
+
+                return eff;
+            }
+
+            // No VoteCount available: fall back to confidence-based shrinkage
+            if (hasCritic)
+            {
+                return raw * 0.78 + critic10 * 0.22;
+            }
+
+            if (!corroborated && raw >= 9.6)
+            {
+                // Unverified 9.6-10.0 without CriticRating/corroboration is almost always a tiny-sample outlier
+                isLowVoteOutlier = true;
+                var virtualVotes = raw >= 9.95 ? 5.0 : 18.0;
+                return (virtualVotes / (virtualVotes + m)) * raw + (m / (virtualVotes + m)) * priorMean;
+            }
+
+            if (!corroborated && raw > priorMean)
+            {
+                // Gentle stabilization for unverified above-prior ratings
+                return raw * 0.94 + priorMean * 0.06;
+            }
+
+            return raw;
         }
 
         private static Dictionary<string, double> NormalizeVector(Dictionary<string, double> vec)

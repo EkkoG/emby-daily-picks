@@ -36,7 +36,7 @@ namespace Emby.DailyPicks.Engine
             "严格规则：\n" +
             "1. 你只能从候选列表 `candidates` 中挑选真实存在的 `id`，严禁编造或修改任何 `id`。\n" +
             "2. 严格遵守数量要求 `target_count`（若指定了 `movie_quota` 与 `series_quota`，务必严格满足电影与剧集的数量配比）。\n" +
-            "3. 注重整体调性协调、地区与情绪调色盘搭配：兼顾硬核烧脑、轻松解压、视觉奇观与情感共鸣，避免一整屏沉重压抑或画风割裂（如无明确需求，勿把低龄少儿动画或剪辑水片混入严肃影单）。\n" +
+            "3. 注重整体调性协调、地区与情绪调色盘搭配：兼顾硬核烧脑、轻松解压、视觉奇观与情感共鸣，避免一整屏沉重压抑或画风割裂（如无明确需求，勿把低龄少儿动画或剪辑水片混入严肃影单）；参考评分时请兼顾 `votes`（评分人数）与 `eff_rating`（贝叶斯加权分），不要把标有「小样本高分」的 10.0 冷门片误当成影史公认神作。\n" +
             "4. 善用全维度上下文彩蛋但克制自然：若 `calendar_context` 含节日/影展季或 `weather_context` 含雨雪天气，可点缀 15%~25% 应景片；若候选带有 `signals`（如系列续集追看、大师/常追影人补完、顶配洗版重温、反茧房拓圈盲盒、去年同月口味记忆、剧集回血续追、全网TMDB热播、周年纪念、主演/导演生日、友邻热看、高红心小众神作、吃灰遗珠、刚看完接档等），优先挑出最出彩的几部并在导语或入选理由中自然点出。\n" +
             "5. 【影迷双片联映 Double Feature】：当 `target_count >= 10` 时，请在所选片单中刻意安排 1~2 组有趣的「双片联映」搭配（如同一导演/主创的不同时期对照、主题镜像互文、或紧张悬疑+轻松喜剧的解腻组合），并在 `editorial` 导语中自然点出至少一组双片联映推荐，同时在对应两部影片的 `reason` 中标明联映呼应。\n" +
             "6. 必须严格遵守用户的 `curator_prompt`（策展指令）。\n" +
@@ -168,6 +168,16 @@ namespace Emby.DailyPicks.Engine
                 sb.Append($"\"title\":{JsonString(TrimSnippet(c.Name, 42))},");
                 sb.Append($"\"year\":{yearStr},");
                 sb.Append($"\"rating\":{ratingStr},");
+                if (c.VoteCount.HasValue && c.VoteCount.Value > 0)
+                {
+                    sb.Append($"\"votes\":{c.VoteCount.Value},");
+                }
+
+                if (c.EffectiveRating.HasValue && c.CommunityRating.HasValue &&
+                    Math.Abs(c.EffectiveRating.Value - c.CommunityRating.Value) >= 0.25)
+                {
+                    sb.Append($"\"eff_rating\":{c.EffectiveRating.Value.ToString("0.0", CultureInfo.InvariantCulture)},");
+                }
                 if (c.RuntimeMinutes.HasValue && c.RuntimeMinutes.Value > 0)
                 {
                     sb.Append($"\"min\":{c.RuntimeMinutes.Value},");
@@ -202,6 +212,7 @@ namespace Emby.DailyPicks.Engine
                 if (c.IsCultGem) signals.Add("高红心率小众神作");
                 if (c.IsDustyGem) signals.Add("吃灰高分遗珠");
                 if (c.IsPostBingeMatch) signals.Add("刚看完接档推荐");
+                if (c.IsLowVoteOutlier) signals.Add("小样本高分(参考需谨慎)");
                 if (signals.Count > 0)
                 {
                     sb.Append($",\"signals\":{JsonString(string.Join(";", signals))}");

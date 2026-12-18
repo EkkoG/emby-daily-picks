@@ -1029,13 +1029,18 @@ namespace Emby.DailyPicks.Services
             var (specScore, specBadge) = DetectQualitySpec(item, tags);
 
             var mediaType = item.GetType().Name;
+            var tmdbIdVal = string.Empty;
             var tmdbKey = string.Empty;
             if (item.ProviderIds != null &&
                 item.ProviderIds.TryGetValue("Tmdb", out var tmdbId) &&
                 !string.IsNullOrWhiteSpace(tmdbId))
             {
-                tmdbKey = $"{mediaType}:{tmdbId.Trim()}";
+                tmdbIdVal = tmdbId.Trim();
+                tmdbKey = $"{mediaType}:{tmdbIdVal}";
             }
+
+            var voteCount = VoteCountResolver.Resolve(Plugin.Instance?.EmbyCachePath, mediaType, tmdbIdVal, item.Path);
+            var hasCorroboration = DetectReviewCorroboration(item, tags);
 
             return new CandidateItem
             {
@@ -1045,6 +1050,8 @@ namespace Emby.DailyPicks.Services
                 TmdbKey = tmdbKey,
                 CommunityRating = item.CommunityRating.HasValue ? (double?)item.CommunityRating.Value : null,
                 CriticRating = item.CriticRating.HasValue ? (double?)item.CriticRating.Value : null,
+                VoteCount = voteCount,
+                HasReviewCorroboration = hasCorroboration,
                 ProductionYear = item.ProductionYear,
                 PremiereDateUtc = premiereUtc,
                 DateCreatedUtc = item.DateCreated != default ? (DateTime?)item.DateCreated.UtcDateTime : null,
@@ -1064,6 +1071,33 @@ namespace Emby.DailyPicks.Services
                 AnniversaryNote = CalendarContext.ComputeAnniversaryNote(premiereUtc, item.ProductionYear, todayLocal),
                 IsPlayed = isPlayed,
             };
+        }
+
+        private static bool DetectReviewCorroboration(BaseItem item, List<string> tags)
+        {
+            if (item == null) return false;
+            if (item.CriticRating.HasValue && item.CriticRating.Value > 0) return true;
+            if (!string.IsNullOrWhiteSpace(item.Overview) &&
+                item.Overview.TrimStart().StartsWith("【AI影评】", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (tags != null && tags.Count > 0)
+            {
+                foreach (var t in tags)
+                {
+                    if (string.IsNullOrWhiteSpace(t)) continue;
+                    var lower = t.Trim().ToLowerInvariant();
+                    if (lower.Contains("top250") || lower.Contains("top 250") || lower.Contains("双源") ||
+                        lower.Contains("豆瓣") || lower.Contains("imdb") || lower.Contains("神作"))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         private static (double Score, string Badge) DetectQualitySpec(BaseItem item, List<string> tags)
@@ -1554,6 +1588,10 @@ namespace Emby.DailyPicks.Services
                 TmdbKey = c.TmdbKey,
                 CommunityRating = c.CommunityRating,
                 CriticRating = c.CriticRating,
+                VoteCount = c.VoteCount,
+                HasReviewCorroboration = c.HasReviewCorroboration,
+                EffectiveRating = null,
+                IsLowVoteOutlier = false,
                 ProductionYear = c.ProductionYear,
                 PremiereDateUtc = c.PremiereDateUtc,
                 DateCreatedUtc = c.DateCreatedUtc,

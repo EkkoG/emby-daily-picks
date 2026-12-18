@@ -577,5 +577,61 @@ namespace Emby.DailyPicks.Tests
             Assert.Contains("反茧房拓圈", prompt);
             Assert.Contains("双片联映", LlmCurator.SystemPrompt);
         }
+
+        [Fact]
+        public void BayesianRating_Shrinks_LowVote_And_Uncorroborated_10_Outliers()
+        {
+            // 1. Top-level TMDB cache JSON parser ignores nested similar item vote_count
+            var tmdbJson = "{\"id\":1368337,\"vote_average\":8.015,\"vote_count\":5139,\"similar\":{\"results\":[{\"id\":99,\"vote_count\":1}]}}";
+            Assert.Equal(5139, Emby.DailyPicks.Services.VoteCountResolver.ParseTopLevelTmdbVoteCount(tmdbJson));
+
+            // 2. NFO <votes> parser handles comma-formatted vote counts
+            Assert.Equal(12345, Emby.DailyPicks.Services.VoteCountResolver.ParseNfoVotes("<movie><rating>9.1</rating><votes>12,345</votes></movie>"));
+
+            // 3. IMDB Bayesian shrinkage: 2-vote 10.0 movie MUST lose to 25000-vote 9.3 Shawshank
+            var poolMean = 7.6;
+            var lowVoteTen = new CandidateItem { InternalId = 1, Name = "2-Vote 10.0", CommunityRating = 10.0, VoteCount = 2, DedupKey = "b1" };
+            var shawshank = new CandidateItem { InternalId = 2, Name = "肖申克的救赎", CommunityRating = 9.3, CriticRating = 89, VoteCount = 25000, DedupKey = "b2" };
+            var unverifiedTen = new CandidateItem { InternalId = 3, Name = "Uncorroborated 10.0", CommunityRating = 10.0, DedupKey = "b3" };
+            var verifiedGodfather = new CandidateItem { InternalId = 4, Name = "教父", CommunityRating = 9.2, CriticRating = 97, DedupKey = "b4" };
+
+            var effLow = SmartRecommender.ComputeBayesianRating(lowVoteTen, poolMean, out var lowOutlier);
+            var effShaw = SmartRecommender.ComputeBayesianRating(shawshank, poolMean, out var shawOutlier);
+            var effUnver = SmartRecommender.ComputeBayesianRating(unverifiedTen, poolMean, out var unverOutlier);
+            var effGod = SmartRecommender.ComputeBayesianRating(verifiedGodfather, poolMean, out var godOutlier);
+
+            Assert.True(lowOutlier);
+            Assert.False(shawOutlier);
+            Assert.True(unverOutlier);
+            Assert.False(godOutlier);
+            Assert.True(effShaw > effLow + 1.0, $"Expected Shawshank ({effShaw:F2}) >> 2-vote 10.0 ({effLow:F2})");
+            Assert.True(effGod > effUnver + 1.0, $"Expected Godfather ({effGod:F2}) >> unverified 10.0 ({effUnver:F2})");
+
+            // 4. TopRated mode ranks Shawshank & Godfather ahead of 10.0 outliers
+            var rule = new PickRule
+            {
+                Id = "bayes_top",
+                Name = "Top Bayesian",
+                MediaTypes = "Movie",
+                MinRating = 7.0,
+                Count = 2,
+                CooldownDays = 0,
+                MaxPerLeadPerson = 0,
+                SelectionMode = "TopRated",
+            };
+            var topRes = SelectionEngine.SelectDailyItems(
+                rule,
+                new List<CandidateItem> { lowVoteTen, shawshank, unverifiedTen, verifiedGodfather },
+                null,
+                new DateTime(2026, 12, 19),
+                forceRotate: false,
+                customSeed: 42);
+
+            Assert.Equal(2, topRes.Selected.Count);
+            Assert.Contains(topRes.Selected, x => x.InternalId == 2);
+            Assert.Contains(topRes.Selected, x => x.InternalId == 4);
+            Assert.DoesNotContain(topRes.Selected, x => x.InternalId == 1);
+            Assert.DoesNotContain(topRes.Selected, x => x.InternalId == 3);
+        }
     }
 }
