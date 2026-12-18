@@ -9,6 +9,7 @@ using Emby.DailyPicks.Configuration;
 using Emby.DailyPicks.Engine;
 using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Model.Entities;
@@ -55,12 +56,28 @@ namespace Emby.DailyPicks.Services
     {
         private static readonly SemaphoreSlim RunLock = new SemaphoreSlim(1, 1);
 
-        // Matches optional leading version/prefix tags like "[LTX中字] " before code extraction
+        private static readonly string[] DedupProviders = { "Tmdb", "Imdb", "Tvdb", "MetaTube" };
+
         private static readonly Regex LeadingBracketTagRe =
             new Regex(@"^\s*(?:\[[^\]]{1,20}\]\s*)+", RegexOptions.Compiled);
 
         private static readonly Regex CodePrefixRe =
             new Regex(@"^([A-Z]{2,8})[-_ ]?0*(\d{2,6})\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ChineseWordTokenRe =
+            new Regex(@"(?:^|[\s._\-\[\]()/])(?:chs|cht|zh-cn|zh-tw|zh-hk|zh-hans|zh-hant)(?:$|[\s._\-\[\]()/])", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly HashSet<string> ChineseIsoCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "chi", "zho", "cmn", "yue", "zh", "zh-cn", "zh-tw", "zh-hk", "zh-hans", "zh-hant", "chs", "cht",
+        };
+
+        private sealed class BatchRunCache
+        {
+            public HashSet<string> BirthdayPersonNames;
+            public Dictionary<long, (string Key, string Name, int Order)> FranchiseByItemId;
+            public Dictionary<long, int> SeriesEpisodeCountById = new Dictionary<long, int>();
+        }
 
         private readonly ILibraryManager _libraryManager;
         private readonly ICollectionManager _collectionManager;
@@ -96,14 +113,15 @@ namespace Emby.DailyPicks.Services
 
         public DailyPicksHistoryDocument GetHistorySnapshot()
         {
-            return CreateHistoryStore().Load();
+            return CreateHistoryStore().Load(throwOnCorrupt: false);
         }
 
-        public UserPicksLookupResult GetUserPicks(string ruleIdOrName, string userId)
+        public UserPicksLookupResult GetUserPicks(string ruleIdOrName, string userId, bool isAdmin = true)
         {
             var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
             var rules = (config.Rules ?? new List<PickRule>())
                 .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Name))
+                .Where(r => isAdmin || r.Enabled)
                 .ToList();
 
             PickRule matched = null;
@@ -112,9 +130,13 @@ namespace Emby.DailyPicks.Services
                 matched = rules.FirstOrDefault(r =>
                     string.Equals(r.Id, ruleIdOrName, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(r.Name, ruleIdOrName, StringComparison.OrdinalIgnoreCase));
+                // Do NOT silently fall back to another rule if caller explicitly asked for a missing/disabled ruleId
+                if (matched == null)
+                {
+                    return new UserPicksLookupResult { UserId = NormalizeUserId(userId) };
+                }
             }
-
-            if (matched == null)
+            else
             {
                 matched = rules.FirstOrDefault(r => r.Enabled) ?? rules.FirstOrDefault();
             }
@@ -126,7 +148,7 @@ namespace Emby.DailyPicks.Services
             }
 
             var ruleKey = string.IsNullOrWhiteSpace(matched.Id) ? matched.Name : matched.Id;
-            var historyDoc = CreateHistoryStore().Load();
+            var historyDoc = CreateHistoryStore().Load(throwOnCorrupt: false);
             if (!historyDoc.Rules.TryGetValue(ruleKey, out var hist) || hist == null)
             {
                 return new UserPicksLookupResult
@@ -135,6 +157,28 @@ namespace Emby.DailyPicks.Services
                     RuleName = matched.Name,
                     UserId = normUid,
                 };
+            }
+
+            var targetUser = !string.IsNullOrEmpty(normUid) ? ResolveUser(normUid) : null;
+
+            List<string> FilterVisibleIds(IEnumerable<long> rawIds)
+            {
+                var outIds = new List<string>();
+                if (rawIds == null) return outIds;
+                // Fail-closed: non-admin callers MUST resolve to a concrete Emby user for visibility filtering
+                if (!isAdmin && targetUser == null) return outIds;
+                foreach (var id in rawIds)
+                {
+                    if (targetUser != null)
+                    {
+                        var item = _libraryManager.GetItemById(id);
+                        if (item == null || !item.IsVisible(targetUser)) continue;
+                    }
+
+                    outIds.Add(id.ToString(CultureInfo.InvariantCulture));
+                }
+
+                return outIds;
             }
 
             if (!string.IsNullOrEmpty(normUid) &&
@@ -153,7 +197,7 @@ namespace Emby.DailyPicks.Services
                     UsedLlm = slate.UsedLlm,
                     Theme = slate.Theme ?? string.Empty,
                     LastDate = slate.LastDate ?? hist.LastDate ?? string.Empty,
-                    ItemIds = slate.ItemIds.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToList(),
+                    ItemIds = FilterVisibleIds(slate.ItemIds),
                 };
             }
 
@@ -166,19 +210,13 @@ namespace Emby.DailyPicks.Services
                 UsedLlm = !string.IsNullOrWhiteSpace(hist.LastTheme) || !string.IsNullOrWhiteSpace(hist.LastEditorial),
                 Theme = hist.LastTheme ?? string.Empty,
                 LastDate = hist.LastDate ?? string.Empty,
-                ItemIds = (hist.TodayItemIds ?? new List<long>())
-                    .Select(id => id.ToString(CultureInfo.InvariantCulture))
-                    .ToList(),
+                ItemIds = FilterVisibleIds(hist.TodayItemIds),
             };
         }
 
-        private static string NormalizeUserId(string userId)
+        public static string NormalizeUserId(string userId)
         {
-            if (string.IsNullOrWhiteSpace(userId))
-            {
-                return string.Empty;
-            }
-
+            if (string.IsNullOrWhiteSpace(userId)) return string.Empty;
             return userId.Trim().Replace("-", string.Empty).ToLowerInvariant();
         }
 
@@ -209,9 +247,33 @@ namespace Emby.DailyPicks.Services
             string onlyRuleId,
             bool forceRotate,
             CancellationToken cancellationToken,
-            IProgress<double> progress = null)
+            IProgress<double> progress = null,
+            TimeSpan? lockTimeout = null)
         {
-            await RunLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            bool acquired;
+            if (lockTimeout.HasValue)
+            {
+                acquired = await RunLock.WaitAsync(lockTimeout.Value, cancellationToken).ConfigureAwait(false);
+                if (!acquired)
+                {
+                    return new List<RuleSyncResult>
+                    {
+                        new RuleSyncResult
+                        {
+                            RuleId = onlyRuleId ?? string.Empty,
+                            RuleName = "Daily Picks",
+                            Skipped = true,
+                            Message = "已有另一个每日精选同步任务正在运行，请稍后再试。",
+                        },
+                    };
+                }
+            }
+            else
+            {
+                await RunLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                acquired = true;
+            }
+
             try
             {
                 var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
@@ -230,8 +292,11 @@ namespace Emby.DailyPicks.Services
                 }
 
                 var store = CreateHistoryStore();
-                var historyDoc = store.Load();
+                // Refuse to silently wipe other rules' history if existing file fails to parse/load!
+                var historyDoc = store.Load(throwOnCorrupt: true);
                 var todayLocal = DateTime.Now.Date;
+                var nowUtc = DateTime.UtcNow;
+                var batchCache = new BatchRunCache();
 
                 for (var i = 0; i < rules.Count; i++)
                 {
@@ -241,9 +306,16 @@ namespace Emby.DailyPicks.Services
 
                     try
                     {
-                        var res = await RunSingleRuleAsync(rule, ruleKey, historyDoc, todayLocal, forceRotate, cancellationToken)
+                        var res = await RunSingleRuleAsync(
+                            rule, ruleKey, historyDoc, todayLocal, nowUtc, forceRotate, batchCache, cancellationToken)
                             .ConfigureAwait(false);
                         results.Add(res);
+                        // Persist incrementally after each completed rule so partial progress/LLM tokens are never lost
+                        store.Save(historyDoc);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
                     }
                     catch (Exception ex)
                     {
@@ -260,12 +332,11 @@ namespace Emby.DailyPicks.Services
                     progress?.Report((i + 1) * 100.0 / rules.Count);
                 }
 
-                store.Save(historyDoc);
                 return results;
             }
             finally
             {
-                RunLock.Release();
+                if (acquired) RunLock.Release();
             }
         }
 
@@ -274,14 +345,16 @@ namespace Emby.DailyPicks.Services
             string ruleKey,
             DailyPicksHistoryDocument historyDoc,
             DateTime todayLocal,
+            DateTime nowUtc,
             bool forceRotate,
+            BatchRunCache batchCache,
             CancellationToken cancellationToken)
         {
             historyDoc.Rules.TryGetValue(ruleKey, out var prevHistory);
             var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
             var llmSettings = config.Llm;
             var wantLlm = rule.UseLlm && LlmClient.IsConfigured(llmSettings);
-            var isSmart = string.Equals(rule.SelectionMode, "SmartTaste", StringComparison.OrdinalIgnoreCase);
+            var isSmart = string.Equals((rule.SelectionMode ?? "SmartTaste").Trim(), "SmartTaste", StringComparison.OrdinalIgnoreCase);
 
             var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var isPlaylist = string.Equals(rule.OutputType, "Playlist", StringComparison.OrdinalIgnoreCase);
@@ -289,19 +362,26 @@ namespace Emby.DailyPicks.Services
             var wantPerUser = rule.EnablePerUserPicks || isVirtualOnly;
             var wantPerUserLlm = wantPerUser && wantLlm && rule.EnablePerUserLlm;
             var targetCount = Math.Max(1, rule.Count > 0 ? rule.Count : 30);
+            var fingerprint = SelectionEngine.ComputeRuleConfigFingerprint(rule);
 
-            // Fast-path: if already refreshed today and not forceRotate (and per-user picks / per-user LLM already satisfied)
+            // Fast-path: respects ConfigFingerprint, Count, per-user date, and avoids endless rescans if 1 user LLM failed today
+            var configUnchanged = prevHistory != null &&
+                                  string.Equals(prevHistory.ConfigFingerprint, fingerprint, StringComparison.Ordinal);
             var hasPerUserIfNeeded = !wantPerUser || (
                 prevHistory?.UserPicks != null
                 && prevHistory.UserPicks.Count > 0
-                && (!wantPerUserLlm || prevHistory.UserPicks.Values.All(s => s != null && s.UsedLlm))
+                && prevHistory.UserPicks.Values.All(s => s != null && string.Equals(s.LastDate, todayStr, StringComparison.Ordinal))
+                && (!wantPerUserLlm || prevHistory.UserPicks.Values.All(s => s.UsedLlm || string.Equals(s.LlmAttemptedDate, todayStr, StringComparison.Ordinal)))
             );
+
             if (!forceRotate &&
+                configUnchanged &&
                 hasPerUserIfNeeded &&
                 prevHistory != null &&
                 string.Equals(prevHistory.LastDate, todayStr, StringComparison.Ordinal) &&
                 prevHistory.TodayItemIds != null &&
-                prevHistory.TodayItemIds.Count > 0)
+                prevHistory.TodayItemIds.Count > 0 &&
+                prevHistory.TodayItemIds.Count <= targetCount)
             {
                 var aliveIds = prevHistory.TodayItemIds
                     .Where(id => _libraryManager.GetItemById(id) != null)
@@ -309,19 +389,22 @@ namespace Emby.DailyPicks.Services
 
                 if (aliveIds.Length >= Math.Min(targetCount, Math.Max(1, prevHistory.TodayItemIds.Count / 2)))
                 {
-                    string fastTargetId = string.Empty;
+                    string fastTargetId = prevHistory.LastTargetId ?? string.Empty;
                     int fastAdded = 0;
                     int fastRemoved = 0;
                     if (isPlaylist)
                     {
-                        (fastTargetId, fastAdded, fastRemoved) = await SyncPlaylistAsync(rule, aliveIds, cancellationToken).ConfigureAwait(false);
+                        (fastTargetId, fastAdded, fastRemoved) = await SyncPlaylistAsync(
+                            rule, aliveIds, prevHistory.LastTargetId, alreadySyncedToday: true, cancellationToken).ConfigureAwait(false);
                     }
                     else if (!isVirtualOnly)
                     {
-                        (fastTargetId, fastAdded, fastRemoved) = await SyncBoxSetAsync(rule, aliveIds).ConfigureAwait(false);
+                        (fastTargetId, fastAdded, fastRemoved) = await SyncBoxSetAsync(
+                            rule, aliveIds, prevHistory.LastTargetId, overviewText: null, clearStaleOverview: false).ConfigureAwait(false);
                     }
 
                     prevHistory.LastTargetId = fastTargetId ?? string.Empty;
+                    if (!wantPerUser) prevHistory.UserPicks = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase);
                     historyDoc.Rules[ruleKey] = prevHistory;
 
                     var fastPerUser = prevHistory.UserPicks?.Count ?? 0;
@@ -330,12 +413,7 @@ namespace Emby.DailyPicks.Services
                         ? (fastPerUserLlm > 0 ? $"，千人千面 {fastPerUser} 人(LLM {fastPerUserLlm})" : $"，千人千面 {fastPerUser} 人")
                         : string.Empty;
                     var fastText = $"今日已刷新，保持 {aliveIds.Length} 项（新增 {fastAdded}，移出 {fastRemoved}{fastPerUserPart}）";
-                    _logger.Info(
-                        "DailyPicks [{0}] -> {1} (id={2}): {3}",
-                        rule.Name,
-                        isVirtualOnly ? "VirtualOnly" : (isPlaylist ? "Playlist" : "BoxSet"),
-                        fastTargetId,
-                        fastText);
+                    _logger.Info("DailyPicks [{0}] -> {1} (id={2}): {3}", rule.Name, isVirtualOnly ? "VirtualOnly" : (isPlaylist ? "Playlist" : "BoxSet"), fastTargetId, fastText);
 
                     return new RuleSyncResult
                     {
@@ -357,44 +435,97 @@ namespace Emby.DailyPicks.Services
                 }
             }
 
-            var candidates = LoadCandidatesForRule(rule, todayLocal);
+            var effectiveForceRotate = forceRotate || !configUnchanged;
+            var needPeople = isSmart || wantLlm || wantPerUser || rule.MaxPerLeadPerson > 0 ||
+                             string.Equals((rule.SelectionMode ?? "").Trim(), "Balanced", StringComparison.OrdinalIgnoreCase);
+            var needVotes = isSmart || wantLlm || wantPerUser ||
+                            string.Equals((rule.SelectionMode ?? "").Trim(), "TopRated", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals((rule.SelectionMode ?? "").Trim(), "Balanced", StringComparison.OrdinalIgnoreCase);
+            var probeMediaStreams = rule.EnableRichDimensions && (isSmart || wantLlm || wantPerUser);
+
+            var candidates = LoadCandidatesForRule(rule, todayLocal, needPeople, needVotes, probeMediaStreams);
+
+            // Enrich with free weekly IMDb public ratings/votes dataset if enabled
+            if (needVotes && (config.External?.EnableImdbDataset ?? true) && candidates.Count > 0)
+            {
+                await EnrichImdbRatingsAsync(candidates, cancellationToken).ConfigureAwait(false);
+            }
 
             List<UserInteraction> interactions = null;
             List<CandidateItem> profileContext = null;
-            Dictionary<string, Dictionary<long, string>> seriesCatchupByUser = null;
+            Dictionary<string, Dictionary<long, (int PlayedCount, string Note)>> seriesCatchupByUser = null;
             ExternalContextInfo externalContext = null;
+            TfIdfCorpus sharedCorpus = null;
 
             if (isSmart || wantLlm || wantPerUser)
             {
-                (interactions, profileContext, seriesCatchupByUser) = LoadSmartInteractions(rule, candidates, todayLocal);
+                (interactions, profileContext, seriesCatchupByUser) = LoadSmartInteractions(rule, candidates, todayLocal, nowUtc, wantPerUser, batchCache);
                 PopulateGlobalPlayCounts(candidates, interactions);
             }
 
+            var globalCandidates = candidates;
             if (rule.EnableRichDimensions && (isSmart || wantLlm || wantPerUser))
             {
-                AnnotateBirthdayPeople(candidates, todayLocal);
-                AnnotateFranchises(profileContext ?? candidates, config);
+                AnnotateBirthdayPeople(candidates, todayLocal, batchCache);
+                AnnotateFranchises(profileContext ?? candidates, config, batchCache);
                 externalContext = await ExternalSignalsClient.FetchDailyContextAsync(config.External, todayLocal, cancellationToken)
                     .ConfigureAwait(false);
 
-                // If rule targets a single ProfileUserId, attach their series catch-up notes directly
+                // Optional incremental /v1/embeddings semantic vectors + full-library CuratorPrompt recall
+                if (llmSettings != null && llmSettings.Enabled && llmSettings.EnableEmbeddings)
+                {
+                    HashSet<long> prioritySeedIds = null;
+                    if (interactions != null && interactions.Count > 0)
+                    {
+                        prioritySeedIds = new HashSet<long>(
+                            interactions
+                                .Where(x => x != null && (x.IsFavorite || x.Played || x.PlayCount > 0))
+                                .Select(x => x.ItemInternalId));
+                    }
+
+                    var (itemEmbs, promptEmb) = await EmbeddingStore.LoadAndWarmAsync(
+                        llmSettings,
+                        Plugin.Instance?.EmbeddingsFilePath,
+                        profileContext ?? candidates,
+                        rule.CuratorPrompt,
+                        cancellationToken,
+                        prioritySeedIds: prioritySeedIds).ConfigureAwait(false);
+                    if (externalContext == null) externalContext = new ExternalContextInfo();
+                    externalContext.ItemEmbeddings = itemEmbs;
+                    externalContext.CuratorPromptEmbedding = promptEmb;
+                }
+
+                // Never mutate ProfileUserId catch-up annotations onto shared candidates (prevents cross-user leak into per-user slates!)
                 var singleProfileUid = NormalizeUserId(rule.ProfileUserId);
                 if (!string.IsNullOrEmpty(singleProfileUid) &&
                     seriesCatchupByUser != null &&
-                    seriesCatchupByUser.TryGetValue(singleProfileUid, out var singleCatchups))
+                    seriesCatchupByUser.TryGetValue(singleProfileUid, out var singleCatchups) &&
+                    singleCatchups.Count > 0)
                 {
-                    foreach (var c in candidates)
+                    globalCandidates = candidates.Select(c =>
                     {
-                        if (singleCatchups.TryGetValue(c.InternalId, out var note))
+                        var clone = c.ShallowCloneForScoring();
+                        if (singleCatchups.TryGetValue(c.InternalId, out var cu))
                         {
-                            c.IsSeriesCatchup = true;
-                            c.SeriesCatchupNote = note;
+                            clone.IsSeriesCatchup = true;
+                            clone.UserPlayedEpisodeCount = cu.PlayedCount;
+                            clone.SeriesCatchupNote = cu.Note;
                         }
-                    }
+
+                        return clone;
+                    }).ToList();
                 }
             }
 
-            // When LLM reranking is enabled, recall an expanded SmartTaste pool (60-90 items) first
+            // Precompute shared read-only TF-IDF corpus ONCE per rule (reused across global + all per-user slates!)
+            if (isSmart || wantPerUser)
+            {
+                var archetype = SmartRecommender.ResolveArchetype(rule, candidates);
+                var includeRegion = rule.EnableRichDimensions && !string.Equals(archetype, "AdultCollector", StringComparison.OrdinalIgnoreCase);
+                sharedCorpus = SmartRecommender.BuildSharedCorpus(profileContext ?? candidates, includeRegion);
+            }
+
+            // Expand recall pool when LLM reranking is enabled
             var effectiveRule = rule;
             if (wantLlm)
             {
@@ -405,14 +536,16 @@ namespace Emby.DailyPicks.Services
 
             var selection = SelectionEngine.SelectDailyItems(
                 effectiveRule,
-                candidates,
+                globalCandidates,
                 prevHistory,
                 todayLocal,
-                forceRotate,
+                effectiveForceRotate,
                 customSeed: null,
                 profileContextItems: profileContext,
                 interactions: interactions,
-                externalContext: externalContext);
+                externalContext: externalContext,
+                nowUtcOverride: nowUtc,
+                sharedCorpus: sharedCorpus);
 
             var finalSelected = selection.Selected;
             var usedLlm = false;
@@ -427,7 +560,7 @@ namespace Emby.DailyPicks.Services
                 {
                     var tasteSeeds = ExtractTasteSeeds(rule, profileContext, interactions);
                     var recentFinished = rule.EnableRichDimensions
-                        ? ExtractRecentFinished(rule.ProfileUserId, profileContext, interactions, DateTime.UtcNow)
+                        ? ExtractRecentFinished(rule, profileContext, interactions, nowUtc)
                         : null;
                     var userPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext);
                     var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, userPrompt, cancellationToken)
@@ -442,20 +575,16 @@ namespace Emby.DailyPicks.Services
                             usedLlm = true;
                             theme = curated.Theme;
                             editorial = curated.Editorial;
-                            if (!isPlaylist && rule.WriteBoxSetOverview)
+                            if (!isPlaylist && !isVirtualOnly && rule.WriteBoxSetOverview)
                             {
                                 boxSetOverview = LlmCurator.FormatBoxSetOverview(
-                                    todayLocal,
-                                    curated.Theme,
-                                    curated.Editorial,
-                                    curated.Selected,
-                                    curated.ReasonsById);
+                                    todayLocal, curated.Theme, curated.Editorial, curated.Selected, curated.ReasonsById);
                             }
                         }
                         else
                         {
-                            llmNote = "（LLM 返回格式无效，已自动回退 SmartTaste）";
-                            _logger.Warn("DailyPicks [{0}]: LLM response could not be parsed; falling back to SmartTaste.", rule.Name);
+                            llmNote = "（LLM 返回格式无效或幻觉比例过高，已自动回退 SmartTaste）";
+                            _logger.Warn("DailyPicks [{0}]: LLM response failed validation; falling back to SmartTaste.", rule.Name);
                         }
                     }
                     else
@@ -464,70 +593,84 @@ namespace Emby.DailyPicks.Services
                         _logger.Warn("DailyPicks [{0}]: LLM call failed ({1}); falling back to SmartTaste.", rule.Name, llmResp.Error);
                     }
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     llmNote = $"（LLM 异常已自动回退: {ex.Message}）";
                     _logger.Warn("DailyPicks [{0}]: LLM exception ({1}); falling back to SmartTaste.", rule.Name, ex.Message);
                 }
 
-                // If LLM failed, trim expanded recall pool back down to exact targetCount
                 if (!usedLlm && finalSelected.Count > targetCount)
                 {
                     finalSelected = finalSelected.Take(targetCount).ToList();
                 }
 
-                // Rebuild updated history strictly for the final chosen items
-                var finalHistory = RebuildHistoryForFinalSelection(prevHistory, finalSelected, todayLocal, rule.CooldownDays);
+                var finalHistory = RebuildHistoryForFinalSelection(prevHistory, finalSelected, todayLocal, nowUtc, rule.CooldownDays, fingerprint);
                 finalHistory.LastTheme = theme;
                 finalHistory.LastEditorial = editorial;
+                finalHistory.ManagedOverviewWritten = !string.IsNullOrWhiteSpace(boxSetOverview);
                 selection.UpdatedHistory = finalHistory;
             }
             else if (finalSelected.Count > targetCount)
             {
                 finalSelected = finalSelected.Take(targetCount).ToList();
+                selection.UpdatedHistory.TodayItemIds = finalSelected.Select(x => x.InternalId).ToList();
             }
 
+            selection.UpdatedHistory.ConfigFingerprint = fingerprint;
             var selectedIds = finalSelected.Select(x => x.InternalId).ToArray();
 
-            // Compute zero-pollution per-user personalized SmartTaste (+ optional LLM) slates in memory
+            // Compute zero-pollution per-user personalized slates (reusing sharedCorpus!)
             var perUserCount = 0;
             var perUserLlmCount = 0;
             if (wantPerUser && interactions != null && interactions.Count > 0)
             {
                 var updatedUserPicks = await ComputePerUserSlatesAsync(
                     rule,
+                    fingerprint,
                     candidates,
                     profileContext,
                     interactions,
                     seriesCatchupByUser,
                     externalContext,
+                    sharedCorpus,
                     prevHistory?.UserPicks,
                     todayLocal,
-                    forceRotate,
+                    nowUtc,
+                    effectiveForceRotate,
                     wantPerUserLlm ? llmSettings : null,
                     cancellationToken).ConfigureAwait(false);
                 selection.UpdatedHistory.UserPicks = updatedUserPicks;
                 perUserCount = updatedUserPicks.Count;
                 perUserLlmCount = updatedUserPicks.Values.Count(s => s != null && s.UsedLlm);
             }
-            else if (prevHistory?.UserPicks != null)
+            else
             {
-                selection.UpdatedHistory.UserPicks = prevHistory.UserPicks;
-                perUserCount = prevHistory.UserPicks.Count;
-                perUserLlmCount = prevHistory.UserPicks.Values.Count(s => s != null && s.UsedLlm);
+                // Explicitly clear stale per-user picks when EnablePerUserPicks is disabled!
+                selection.UpdatedHistory.UserPicks = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase);
             }
 
-            string targetId = string.Empty;
+            string targetId = prevHistory?.LastTargetId ?? string.Empty;
             int added = 0;
             int removed = 0;
+            var clearStaleOverview = selection.Rotated &&
+                                     string.IsNullOrWhiteSpace(boxSetOverview) &&
+                                     (prevHistory?.ManagedOverviewWritten ?? false);
 
             if (isPlaylist)
             {
-                (targetId, added, removed) = await SyncPlaylistAsync(rule, selectedIds, cancellationToken).ConfigureAwait(false);
+                (targetId, added, removed) = await SyncPlaylistAsync(
+                    rule, selectedIds, prevHistory?.LastTargetId, alreadySyncedToday: !selection.Rotated, cancellationToken).ConfigureAwait(false);
             }
             else if (!isVirtualOnly)
             {
-                (targetId, added, removed) = await SyncBoxSetAsync(rule, selectedIds, boxSetOverview).ConfigureAwait(false);
+                (targetId, added, removed) = await SyncBoxSetAsync(
+                    rule, selectedIds, prevHistory?.LastTargetId, boxSetOverview, clearStaleOverview).ConfigureAwait(false);
+                if (clearStaleOverview) selection.UpdatedHistory.ManagedOverviewWritten = false;
+                else if (!string.IsNullOrWhiteSpace(boxSetOverview)) selection.UpdatedHistory.ManagedOverviewWritten = true;
             }
 
             selection.UpdatedHistory.LastTargetId = targetId ?? string.Empty;
@@ -545,12 +688,7 @@ namespace Emby.DailyPicks.Services
                 ? $"[{modeTag}] 已轮换精选 {selectedIds.Length} 项（候选池 {selection.EligiblePoolCount}，新增 {added}，移出 {removed}）{themePart}{perUserPart}{llmNote}"
                 : $"[{modeTag}] 今日已刷新，保持 {selectedIds.Length} 项（新增 {added}，移出 {removed}）{perUserPart}";
 
-            _logger.Info(
-                "DailyPicks [{0}] -> {1} (id={2}): {3}",
-                rule.Name,
-                outTypeLabel,
-                targetId,
-                statusText);
+            _logger.Info("DailyPicks [{0}] -> {1} (id={2}): {3}", rule.Name, outTypeLabel, targetId, statusText);
 
             return new RuleSyncResult
             {
@@ -574,22 +712,39 @@ namespace Emby.DailyPicks.Services
             };
         }
 
+        private async Task EnrichImdbRatingsAsync(List<CandidateItem> candidates, CancellationToken cancellationToken)
+        {
+            var needed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(c.ImdbId)) needed.Add(c.ImdbId);
+            }
+
+            if (needed.Count == 0) return;
+
+            var ratings = await ImdbDatasetStore.GetRatingsForLocalIdsAsync(
+                Plugin.Instance?.ImdbCacheFilePath, needed, cancellationToken).ConfigureAwait(false);
+            if (ratings == null || ratings.Count == 0) return;
+
+            foreach (var c in candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(c.ImdbId) && ratings.TryGetValue(c.ImdbId, out var entry))
+                {
+                    c.ImdbRating = entry.Rating;
+                    c.ImdbVotes = entry.Votes;
+                }
+            }
+        }
+
         private string[] GetIncludeTypesForRule(PickRule rule)
         {
-            if (string.Equals(rule.MediaTypes, "Series", StringComparison.OrdinalIgnoreCase))
-            {
-                return new[] { "Series" };
-            }
-
-            if (string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase))
-            {
-                return new[] { "Movie", "Series" };
-            }
-
+            var mt = (rule.MediaTypes ?? "Movie").Trim();
+            if (string.Equals(mt, "Series", StringComparison.OrdinalIgnoreCase)) return new[] { "Series" };
+            if (string.Equals(mt, "Both", StringComparison.OrdinalIgnoreCase)) return new[] { "Movie", "Series" };
             return new[] { "Movie" };
         }
 
-        private List<CandidateItem> LoadCandidatesForRule(PickRule rule, DateTime todayLocal)
+        private List<CandidateItem> LoadCandidatesForRule(PickRule rule, DateTime todayLocal, bool needPeople, bool needVotes, bool probeMediaStreams)
         {
             var query = new InternalItemsQuery
             {
@@ -598,15 +753,20 @@ namespace Emby.DailyPicks.Services
                 IsVirtualItem = false,
             };
 
-            if (rule.MinRating > 0)
-            {
-                query.MinCommunityRating = rule.MinRating;
-            }
+            if (rule.MinRating > 0) query.MinCommunityRating = rule.MinRating;
 
             var parentIds = ParseLibraryIds(rule.LibraryIds);
-            if (parentIds.Length > 0)
+            if (parentIds.Length > 0) query.AncestorIds = parentIds;
+
+            // Push ExcludePlayedForUserId directly into Emby SQLite query (avoids 20k N+1 GetUserData calls!)
+            if (!string.IsNullOrWhiteSpace(rule.ExcludePlayedForUserId))
             {
-                query.AncestorIds = parentIds;
+                var playedUser = ResolveUser(rule.ExcludePlayedForUserId);
+                if (playedUser != null)
+                {
+                    query.User = playedUser;
+                    query.IsPlayed = false;
+                }
             }
 
             var items = _libraryManager.GetItemList(query) ?? Array.Empty<BaseItem>();
@@ -616,118 +776,88 @@ namespace Emby.DailyPicks.Services
             var includeTags = SelectionEngine.ParseCsvSet(rule.IncludeTags);
             var excludeTags = SelectionEngine.ParseCsvSet(rule.ExcludeTags);
 
-            User playedUser = null;
-            if (!string.IsNullOrWhiteSpace(rule.ExcludePlayedForUserId))
-            {
-                playedUser = ResolveUser(rule.ExcludePlayedForUserId);
-            }
-
             var candidates = new List<CandidateItem>(items.Length);
+            var seenIds = new HashSet<long>();
             foreach (var item in items)
             {
-                if (item == null || item.InternalId <= 0)
-                {
-                    continue;
-                }
+                if (item == null || item.InternalId <= 0 || !seenIds.Add(item.InternalId)) continue;
 
-                // Pre-filter cheap metadata fields BEFORE loading People / UserData
-                if (rule.MinYear > 0 && (!item.ProductionYear.HasValue || item.ProductionYear.Value < rule.MinYear))
-                {
-                    continue;
-                }
-
-                if (rule.MaxYear > 0 && (!item.ProductionYear.HasValue || item.ProductionYear.Value > rule.MaxYear))
-                {
-                    continue;
-                }
+                if (rule.MinYear > 0 && (!item.ProductionYear.HasValue || item.ProductionYear.Value < rule.MinYear)) continue;
+                if (rule.MaxYear > 0 && (!item.ProductionYear.HasValue || item.ProductionYear.Value > rule.MaxYear)) continue;
 
                 var genres = item.Genres != null
-                    ? item.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).ToList()
+                    ? item.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()).ToList()
                     : new List<string>();
-                if (includeGenres.Count > 0 && !genres.Any(g => includeGenres.Contains(g)))
-                {
-                    continue;
-                }
-
-                if (excludeGenres.Count > 0 && genres.Any(g => excludeGenres.Contains(g)))
-                {
-                    continue;
-                }
+                if (includeGenres.Count > 0 && !genres.Any(g => includeGenres.Contains(g))) continue;
+                if (excludeGenres.Count > 0 && genres.Any(g => excludeGenres.Contains(g))) continue;
 
                 var tags = item.Tags != null
-                    ? item.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).ToList()
+                    ? item.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).ToList()
                     : new List<string>();
-                if (includeTags.Count > 0 && !tags.Any(t => includeTags.Contains(t)))
-                {
-                    continue;
-                }
+                if (includeTags.Count > 0 && !tags.Any(t => includeTags.Contains(t))) continue;
+                if (excludeTags.Count > 0 && tags.Any(t => excludeTags.Contains(t))) continue;
 
-                if (excludeTags.Count > 0 && tags.Any(t => excludeTags.Contains(t)))
-                {
-                    continue;
-                }
-
-                var isPlayed = false;
-                if (playedUser != null)
-                {
-                    var ud = _userDataManager.GetUserData(playedUser, item);
-                    isPlayed = ud != null && ud.Played;
-                    if (isPlayed)
-                    {
-                        continue;
-                    }
-                }
-
-                candidates.Add(BuildCandidateItem(item, genres, tags, isPlayed, todayLocal));
+                candidates.Add(BuildCandidateItem(
+                    item,
+                    genres,
+                    tags,
+                    isPlayed: false,
+                    todayLocal,
+                    needPeople,
+                    needLocalTmdbMeta: needVotes || rule.EnableRichDimensions,
+                    probeNfo: needVotes,
+                    probeMediaStreams: probeMediaStreams));
             }
 
             return candidates;
         }
 
-        private (List<UserInteraction> Interactions, List<CandidateItem> ProfileContext, Dictionary<string, Dictionary<long, string>> SeriesCatchupByUser) LoadSmartInteractions(
+        private (List<UserInteraction> Interactions, List<CandidateItem> ProfileContext, Dictionary<string, Dictionary<long, (int PlayedCount, string Note)>> SeriesCatchupByUser) LoadSmartInteractions(
             PickRule rule,
             List<CandidateItem> eligibleCandidates,
-            DateTime todayLocal)
+            DateTime todayLocal,
+            DateTime nowUtc,
+            bool wantPerUser,
+            BatchRunCache batchCache)
         {
             var interactions = new List<UserInteraction>();
-            var seriesCatchupByUser = new Dictionary<string, Dictionary<long, string>>(StringComparer.OrdinalIgnoreCase);
+            var seriesCatchupByUser = new Dictionary<string, Dictionary<long, (int PlayedCount, string Note)>>(StringComparer.OrdinalIgnoreCase);
             var contextById = new Dictionary<long, CandidateItem>(eligibleCandidates.Count);
-            foreach (var c in eligibleCandidates)
-            {
-                contextById[c.InternalId] = c;
-            }
+            foreach (var c in eligibleCandidates) contextById[c.InternalId] = c;
 
             var users = _userManager.GetUserList(new UserQuery()) ?? Array.Empty<User>();
             var includeTypes = GetIncludeTypesForRule(rule);
-            var includesSeries = includeTypes.Any(t => string.Equals(t, "Series", StringComparison.OrdinalIgnoreCase));
+            var includesSeries = includeTypes.Any(t => string.Equals(t, "Series", StringComparison.OrdinalIgnoreCase)) &&
+                                 eligibleCandidates.Any(c => string.Equals(c.MediaType, "Series", StringComparison.OrdinalIgnoreCase));
             var parentIds = ParseLibraryIds(rule.LibraryIds);
-            var nowUtc = DateTime.UtcNow;
             var abandonedCutoffUtc = nowUtc.AddDays(-30);
             var latestEpisodeCreatedCache = new Dictionary<long, DateTime?>();
+            var totalEpCountCache = batchCache?.SeriesEpisodeCountById ?? new Dictionary<long, int>();
+
+            var singleProfileUid = NormalizeUserId(rule.ProfileUserId);
+            var coupleUids = ParseNormalizedUserIds(rule.CoupleUserIds);
+            var shouldScanEpisodesForUser = new Func<string, bool>(uid =>
+                rule.EnableRichDimensions && includesSeries &&
+                (wantPerUser ||
+                 (string.IsNullOrEmpty(singleProfileUid) && coupleUids.Count == 0) ||
+                 string.Equals(uid, singleProfileUid, StringComparison.OrdinalIgnoreCase) ||
+                 coupleUids.Contains(uid)));
 
             foreach (var u in users)
             {
-                if (u == null)
-                {
-                    continue;
-                }
-
+                if (u == null) continue;
                 var uidStr = NormalizeUserId(u.Id.ToString("N"));
                 var seenForUser = new HashSet<long>();
                 var playedSeriesIds = new HashSet<long>();
                 var multiEpSeriesForUser = new HashSet<long>();
 
-                // v5.0 Dim 7: Pre-scan played Episodes for this user to detect Series Catch-up (>= 3 episodes watched)
                 Dictionary<long, (int Count, DateTime? LastPlayedUtc)> epProgressBySeries = null;
-                if (rule.EnableRichDimensions && includesSeries)
+                if (shouldScanEpisodesForUser(uidStr))
                 {
                     epProgressBySeries = CollectUserEpisodeProgress(u, parentIds);
                     foreach (var kv in epProgressBySeries)
                     {
-                        if (kv.Value.Count >= 3)
-                        {
-                            multiEpSeriesForUser.Add(kv.Key);
-                        }
+                        if (kv.Value.Count >= 3) multiEpSeriesForUser.Add(kv.Key);
                     }
                 }
 
@@ -743,34 +873,19 @@ namespace Emby.DailyPicks.Services
                     if (mode == 0) q.IsFavorite = true;
                     else if (mode == 1) q.IsPlayed = true;
                     else q.IsResumable = true;
-
-                    if (parentIds.Length > 0)
-                    {
-                        q.AncestorIds = parentIds;
-                    }
+                    if (parentIds.Length > 0) q.AncestorIds = parentIds;
 
                     var matched = _libraryManager.GetItemList(q) ?? Array.Empty<BaseItem>();
                     foreach (var it in matched)
                     {
-                        if (it == null || it.InternalId <= 0 || !seenForUser.Add(it.InternalId))
-                        {
-                            continue;
-                        }
-
+                        if (it == null || it.InternalId <= 0 || !seenForUser.Add(it.InternalId)) continue;
                         var ud = _userDataManager.GetUserData(u, it);
-                        if (ud == null)
-                        {
-                            continue;
-                        }
+                        if (ud == null) continue;
 
                         var isSeriesItem = string.Equals(it.GetType().Name, "Series", StringComparison.OrdinalIgnoreCase);
-                        if (isSeriesItem && ud.Played)
-                        {
-                            playedSeriesIds.Add(it.InternalId);
-                        }
+                        if (isSeriesItem && ud.Played) playedSeriesIds.Add(it.InternalId);
 
                         var isPositive = ud.IsFavorite || ud.Played || ud.PlayCount > 0;
-                        // Exclude multi-episode binged series (>= 3 episodes watched) from negative abandoned penalty
                         var isAbandoned = mode == 2
                             && !ud.IsFavorite
                             && !ud.Played
@@ -779,10 +894,7 @@ namespace Emby.DailyPicks.Services
                             && ud.LastPlayedDate.HasValue
                             && ud.LastPlayedDate.Value.UtcDateTime <= abandonedCutoffUtc;
 
-                        if (!isPositive && !isAbandoned)
-                        {
-                            continue;
-                        }
+                        if (!isPositive && !isAbandoned) continue;
 
                         interactions.Add(new UserInteraction
                         {
@@ -797,60 +909,72 @@ namespace Emby.DailyPicks.Services
 
                         if (!contextById.ContainsKey(it.InternalId))
                         {
-                            var genres = it.Genres != null
-                                ? it.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).ToList()
-                                : new List<string>();
-                            var tags = it.Tags != null
-                                ? it.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).ToList()
-                                : new List<string>();
-                            contextById[it.InternalId] = BuildCandidateItem(it, genres, tags, ud.Played, todayLocal);
+                            var genres = it.Genres != null ? it.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()).ToList() : new List<string>();
+                            var tags = it.Tags != null ? it.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).ToList() : new List<string>();
+                            contextById[it.InternalId] = BuildCandidateItem(
+                                it,
+                                genres,
+                                tags,
+                                ud.Played,
+                                todayLocal,
+                                needPeople: true,
+                                needLocalTmdbMeta: rule.EnableRichDimensions,
+                                probeNfo: false,
+                                probeMediaStreams: false);
                         }
                     }
                 }
 
                 CollectFromQuery(0);
                 CollectFromQuery(1);
-                if (rule.EnableRichDimensions)
-                {
-                    CollectFromQuery(2);
-                }
+                if (rule.EnableRichDimensions) CollectFromQuery(2);
 
-                // Compute Series Catch-up candidates for this user
                 if (epProgressBySeries != null && epProgressBySeries.Count > 0)
                 {
-                    var catchups = new Dictionary<long, string>();
+                    var catchups = new Dictionary<long, (int PlayedCount, string Note)>();
                     foreach (var kv in epProgressBySeries)
                     {
                         var sid = kv.Key;
                         var (epCount, lastEpUtc) = kv.Value;
-                        if (epCount < 3 || playedSeriesIds.Contains(sid) || !contextById.ContainsKey(sid))
-                        {
-                            continue;
-                        }
+                        if (epCount < 3 || playedSeriesIds.Contains(sid) || !contextById.TryGetValue(sid, out var seriesCand)) continue;
+                        if (!lastEpUtc.HasValue) continue;
 
-                        if (!lastEpUtc.HasValue)
-                        {
-                            continue;
-                        }
+                        var totalEps = GetSeriesEpisodeCount(sid, totalEpCountCache);
+                        if (totalEps > 0) seriesCand.TotalEpisodeCount = totalEps;
 
                         var latestAdded = GetLatestEpisodeCreatedUtc(sid, latestEpisodeCreatedCache);
                         if (latestAdded.HasValue && latestAdded.Value > lastEpUtc.Value.AddDays(3))
                         {
-                            catchups[sid] = $"已追 {epCount} 集，剧集有新集/新季更新";
+                            catchups[sid] = (epCount, $"已追 {epCount} 集，剧集有新集/新季更新");
                         }
                         else
                         {
                             var pausedDays = (nowUtc - lastEpUtc.Value).TotalDays;
                             if (pausedDays >= 15 && pausedDays <= 120)
                             {
-                                catchups[sid] = $"已追 {epCount} 集，停追 {(int)pausedDays} 天适合回血续追";
+                                catchups[sid] = (epCount, $"已追 {epCount} 集，停追 {(int)pausedDays} 天适合回血续追");
+                            }
+                            else if (totalEps >= 4 && epCount < totalEps && ((double)epCount / totalEps) >= 0.72)
+                            {
+                                catchups[sid] = (epCount, $"已追 {epCount}/{totalEps} 集，临门一脚收官");
                             }
                         }
                     }
 
-                    if (catchups.Count > 0)
+                    if (catchups.Count > 0) seriesCatchupByUser[uidStr] = catchups;
+                }
+            }
+
+            // Populate TotalEpisodeCount for Ended series candidates so Weekend Bingeable Miniseries works
+            if (rule.EnableRichDimensions && includesSeries)
+            {
+                foreach (var c in eligibleCandidates)
+                {
+                    if (string.Equals(c.MediaType, "Series", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(c.SeriesStatus, "Ended", StringComparison.OrdinalIgnoreCase) &&
+                        c.TotalEpisodeCount == 0)
                     {
-                        seriesCatchupByUser[uidStr] = catchups;
+                        c.TotalEpisodeCount = GetSeriesEpisodeCount(c.InternalId, totalEpCountCache);
                     }
                 }
             }
@@ -871,10 +995,7 @@ namespace Emby.DailyPicks.Services
                     Recursive = true,
                     IsVirtualItem = false,
                 };
-                if (parentIds != null && parentIds.Length > 0)
-                {
-                    q.AncestorIds = parentIds;
-                }
+                if (parentIds != null && parentIds.Length > 0) q.AncestorIds = parentIds;
 
                 var episodes = _libraryManager.GetItemList(q) ?? Array.Empty<BaseItem>();
                 foreach (var ep in episodes)
@@ -885,11 +1006,7 @@ namespace Emby.DailyPicks.Services
                     if (progress.TryGetValue(ep.SeriesId, out var prev))
                     {
                         var latest = prev.LastPlayedUtc;
-                        if (lp.HasValue && (!latest.HasValue || lp.Value > latest.Value))
-                        {
-                            latest = lp;
-                        }
-
+                        if (lp.HasValue && (!latest.HasValue || lp.Value > latest.Value)) latest = lp;
                         progress[ep.SeriesId] = (prev.Count + 1, latest);
                     }
                     else
@@ -900,7 +1017,7 @@ namespace Emby.DailyPicks.Services
             }
             catch
             {
-                // Best-effort episode scan; never fail curation
+                // Best-effort episode scan
             }
 
             return progress;
@@ -908,30 +1025,25 @@ namespace Emby.DailyPicks.Services
 
         private DateTime? GetLatestEpisodeCreatedUtc(long seriesId, Dictionary<long, DateTime?> cache)
         {
-            if (cache.TryGetValue(seriesId, out var cached))
-            {
-                return cached;
-            }
+            if (cache.TryGetValue(seriesId, out var cached)) return cached;
 
             DateTime? latest = null;
             try
             {
+                // Push ORDER BY DateCreated DESC LIMIT 1 directly into Emby SQLite query!
                 var eps = _libraryManager.GetItemList(new InternalItemsQuery
                 {
                     AncestorIds = new[] { seriesId },
                     IncludeItemTypes = new[] { "Episode" },
                     Recursive = true,
                     IsVirtualItem = false,
+                    OrderBy = new[] { (ItemSortBy.DateCreated, SortOrder.Descending) },
+                    Limit = 1,
                 }) ?? Array.Empty<BaseItem>();
 
-                foreach (var ep in eps)
+                if (eps.Length > 0 && eps[0] != null && eps[0].DateCreated != default)
                 {
-                    if (ep == null || ep.DateCreated == default) continue;
-                    var dt = ep.DateCreated.UtcDateTime;
-                    if (!latest.HasValue || dt > latest.Value)
-                    {
-                        latest = dt;
-                    }
+                    latest = eps[0].DateCreated.UtcDateTime;
                 }
             }
             catch
@@ -943,68 +1055,138 @@ namespace Emby.DailyPicks.Services
             return latest;
         }
 
-        private void AnnotateFranchises(List<CandidateItem> items, PluginConfiguration config)
+        private int GetSeriesEpisodeCount(long seriesId, Dictionary<long, int> cache)
+        {
+            if (cache.TryGetValue(seriesId, out var cached)) return cached;
+            var count = 0;
+            try
+            {
+                var qr = _libraryManager.GetItemsResult(new InternalItemsQuery
+                {
+                    AncestorIds = new[] { seriesId },
+                    IncludeItemTypes = new[] { "Episode" },
+                    Recursive = true,
+                    IsVirtualItem = false,
+                    Limit = 0,
+                });
+                count = qr?.TotalRecordCount ?? 0;
+            }
+            catch
+            {
+                count = 0;
+            }
+
+            cache[seriesId] = count;
+            return count;
+        }
+
+        private void AnnotateFranchises(List<CandidateItem> items, PluginConfiguration config, BatchRunCache batchCache)
         {
             if (items == null || items.Count == 0) return;
             try
             {
-                var byId = new Dictionary<long, CandidateItem>(items.Count);
-                foreach (var c in items)
+                if (batchCache.FranchiseByItemId == null)
                 {
-                    if (c != null && c.InternalId > 0) byId[c.InternalId] = c;
-                }
+                    var map = new Dictionary<long, (string Key, string Name, int Order)>();
+                    var ownRuleNames = new HashSet<string>(
+                        (config?.Rules ?? new List<PickRule>())
+                            .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Name))
+                            .Select(r => r.Name.Trim()),
+                        StringComparer.OrdinalIgnoreCase);
 
-                // Skip DailyPicks' own curated BoxSets so they are never misclassified as movie franchises
-                var ownRuleNames = new HashSet<string>(
-                    (config?.Rules ?? new List<PickRule>())
-                        .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Name))
-                        .Select(r => r.Name.Trim()),
-                    StringComparer.OrdinalIgnoreCase);
-
-                var boxSets = _libraryManager.GetItemList(new InternalItemsQuery
-                {
-                    IncludeItemTypes = new[] { "BoxSet" },
-                    Recursive = true,
-                }) ?? Array.Empty<BaseItem>();
-
-                foreach (var bs in boxSets)
-                {
-                    if (bs == null || bs.InternalId <= 0 || string.IsNullOrWhiteSpace(bs.Name)) continue;
-                    if (ownRuleNames.Contains(bs.Name.Trim())) continue;
-
-                    var members = _libraryManager.GetItemList(new InternalItemsQuery
+                    var boxSets = _libraryManager.GetItemList(new InternalItemsQuery
                     {
-                        CollectionIds = new[] { bs.InternalId },
-                        IncludeItemTypes = new[] { "Movie" },
+                        IncludeItemTypes = new[] { "BoxSet" },
                         Recursive = true,
-                        IsVirtualItem = false,
                     }) ?? Array.Empty<BaseItem>();
 
-                    // Only BoxSets with 2..12 movies are treated as sequential film franchises/trilogies
-                    if (members.Length < 2 || members.Length > 12) continue;
-
-                    var ordered = members
-                        .Where(m => m != null && m.InternalId > 0)
-                        .OrderBy(m => m.PremiereDate?.UtcDateTime ?? (m.ProductionYear.HasValue ? new DateTime(m.ProductionYear.Value, 1, 1) : DateTime.MaxValue))
-                        .ThenBy(m => m.Name ?? string.Empty, StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-
-                    var fKey = "bs:" + bs.InternalId.ToString(CultureInfo.InvariantCulture);
-                    var fName = bs.Name.Trim();
-                    for (var i = 0; i < ordered.Count; i++)
+                    foreach (var bs in boxSets)
                     {
-                        if (byId.TryGetValue(ordered[i].InternalId, out var cand) && string.IsNullOrEmpty(cand.FranchiseKey))
+                        if (bs == null || bs.InternalId <= 0 || string.IsNullOrWhiteSpace(bs.Name)) continue;
+                        if (ownRuleNames.Contains(bs.Name.Trim())) continue;
+
+                        var members = _libraryManager.GetItemList(new InternalItemsQuery
                         {
-                            cand.FranchiseKey = fKey;
-                            cand.FranchiseName = fName;
-                            cand.FranchiseOrder = i + 1;
+                            CollectionIds = new[] { bs.InternalId },
+                            IncludeItemTypes = new[] { "Movie" },
+                            Recursive = true,
+                            IsVirtualItem = false,
+                        }) ?? Array.Empty<BaseItem>();
+
+                        if (members.Length < 2 || members.Length > 12) continue;
+
+                        var ordered = members
+                            .Where(m => m != null && m.InternalId > 0)
+                            .OrderBy(m => m.PremiereDate?.UtcDateTime ?? (m.ProductionYear.HasValue ? new DateTime(m.ProductionYear.Value, 1, 1) : DateTime.MaxValue))
+                            .ThenBy(m => m.Name ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+
+                        var fKey = "bs:" + bs.InternalId.ToString(CultureInfo.InvariantCulture);
+                        var fName = bs.Name.Trim();
+
+                        // Assign identical FranchiseOrder to duplicate versions of the same work!
+                        var orderByDedupKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        var nextOrder = 1;
+                        foreach (var m in ordered)
+                        {
+                            var dk = BuildDedupKey(m);
+                            if (!orderByDedupKey.TryGetValue(dk, out var ord))
+                            {
+                                ord = nextOrder++;
+                                orderByDedupKey[dk] = ord;
+                            }
+
+                            if (!map.ContainsKey(m.InternalId))
+                            {
+                                map[m.InternalId] = (fKey, fName, ord);
+                            }
                         }
+                    }
+
+                    batchCache.FranchiseByItemId = map;
+                }
+
+                // Apply Emby BoxSet franchises unconditionally so BoxSets never split against tcol:
+                foreach (var c in items)
+                {
+                    if (c == null) continue;
+                    if (batchCache.FranchiseByItemId.TryGetValue(c.InternalId, out var f))
+                    {
+                        c.FranchiseKey = f.Key;
+                        c.FranchiseName = f.Name;
+                        c.FranchiseOrder = f.Order;
+                    }
+                }
+
+                // Fallback: group movies sharing a TMDB belongs_to_collection (works even without Emby Auto BoxSets!)
+                var byTmdbCol = items
+                    .Where(c => c != null && !string.IsNullOrEmpty(c.FranchiseKey) && c.FranchiseKey.StartsWith("tcol:", StringComparison.Ordinal))
+                    .GroupBy(c => c.FranchiseKey, StringComparer.OrdinalIgnoreCase);
+
+                foreach (var grp in byTmdbCol)
+                {
+                    var ordered = grp
+                        .OrderBy(c => c.PremiereDateUtc ?? (c.ProductionYear.HasValue ? new DateTime(c.ProductionYear.Value, 1, 1) : DateTime.MaxValue))
+                        .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    var orderByDk = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    var nextOrd = 1;
+                    foreach (var c in ordered)
+                    {
+                        var dk = !string.IsNullOrEmpty(c.DedupKey) ? c.DedupKey : ("id:" + c.InternalId);
+                        if (!orderByDk.TryGetValue(dk, out var ord))
+                        {
+                            ord = nextOrd++;
+                            orderByDk[dk] = ord;
+                        }
+
+                        c.FranchiseOrder = ord;
                     }
                 }
             }
             catch
             {
-                // Best-effort franchise detection; never fail curation
+                // Best-effort franchise detection
             }
         }
 
@@ -1013,9 +1195,13 @@ namespace Emby.DailyPicks.Services
             List<string> genres,
             List<string> tags,
             bool isPlayed,
-            DateTime todayLocal)
+            DateTime todayLocal,
+            bool needPeople,
+            bool needLocalTmdbMeta,
+            bool probeNfo,
+            bool probeMediaStreams)
         {
-            var people = ExtractKeyPeople(item);
+            var people = needPeople ? ExtractKeyPeople(item) : new List<string>();
             var studios = item.Studios != null
                 ? item.Studios.Where(s => !string.IsNullOrWhiteSpace(s)).Take(2).ToList()
                 : new List<string>();
@@ -1026,21 +1212,38 @@ namespace Emby.DailyPicks.Services
             int? runtimeMin = (item.RunTimeTicks.HasValue && item.RunTimeTicks.Value > 0)
                 ? (int?)Math.Max(1, (int)Math.Round(item.RunTimeTicks.Value / 600_000_000.0))
                 : null;
-            var (specScore, specBadge) = DetectQualitySpec(item, tags);
+
+            var (specScore, specBadge, hasChineseSub, isForeignLang) = DetectMediaStreamSpec(item, tags, locations, probeMediaStreams);
 
             var mediaType = item.GetType().Name;
             var tmdbIdVal = string.Empty;
             var tmdbKey = string.Empty;
-            if (item.ProviderIds != null &&
-                item.ProviderIds.TryGetValue("Tmdb", out var tmdbId) &&
-                !string.IsNullOrWhiteSpace(tmdbId))
+            var imdbIdVal = string.Empty;
+            if (item.ProviderIds != null)
             {
-                tmdbIdVal = tmdbId.Trim();
-                tmdbKey = $"{mediaType}:{tmdbIdVal}";
+                if (item.ProviderIds.TryGetValue("Tmdb", out var tmdbId) && !string.IsNullOrWhiteSpace(tmdbId))
+                {
+                    tmdbIdVal = tmdbId.Trim();
+                    tmdbKey = $"{mediaType}:{tmdbIdVal}";
+                }
+
+                if (item.ProviderIds.TryGetValue("Imdb", out var imdbId) && !string.IsNullOrWhiteSpace(imdbId))
+                {
+                    imdbIdVal = imdbId.Trim();
+                }
             }
 
-            var voteCount = VoteCountResolver.Resolve(Plugin.Instance?.EmbyCachePath, mediaType, tmdbIdVal, item.Path);
-            var hasCorroboration = DetectReviewCorroboration(item, tags);
+            LocalTmdbMetadata localMeta = null;
+            if (needLocalTmdbMeta)
+            {
+                localMeta = VoteCountResolver.ResolveMetadata(Plugin.Instance?.EmbyCachePath, mediaType, tmdbIdVal, item.Path, probeNfo: probeNfo);
+            }
+
+            var seriesStatus = string.Empty;
+            if (item is Series ser && ser.Status.HasValue)
+            {
+                seriesStatus = ser.Status.Value.ToString();
+            }
 
             return new CandidateItem
             {
@@ -1048,18 +1251,23 @@ namespace Emby.DailyPicks.Services
                 Name = item.Name ?? string.Empty,
                 MediaType = mediaType,
                 TmdbKey = tmdbKey,
+                ImdbId = imdbIdVal,
                 CommunityRating = item.CommunityRating.HasValue ? (double?)item.CommunityRating.Value : null,
                 CriticRating = item.CriticRating.HasValue ? (double?)item.CriticRating.Value : null,
-                VoteCount = voteCount,
-                HasReviewCorroboration = hasCorroboration,
+                VoteCount = localMeta?.VoteCount,
+                HasReviewCorroboration = DetectReviewCorroboration(item, tags),
                 ProductionYear = item.ProductionYear,
                 PremiereDateUtc = premiereUtc,
                 DateCreatedUtc = item.DateCreated != default ? (DateTime?)item.DateCreated.UtcDateTime : null,
                 RuntimeMinutes = runtimeMin,
+                SeriesStatus = seriesStatus,
                 Genres = genres,
                 Tags = tags,
                 Studios = studios,
                 People = people,
+                TmdbKeywords = localMeta?.Keywords ?? new List<string>(),
+                FranchiseKey = !string.IsNullOrEmpty(localMeta?.CollectionId) ? ("tcol:" + localMeta.CollectionId) : string.Empty,
+                FranchiseName = localMeta?.CollectionName ?? string.Empty,
                 ProductionLocations = locations,
                 Region = CalendarContext.NormalizeRegion(locations),
                 LeadPerson = people.Count > 0 ? people[0] : string.Empty,
@@ -1068,6 +1276,8 @@ namespace Emby.DailyPicks.Services
                 OverviewLength = item.Overview?.Length ?? 0,
                 QualitySpecScore = specScore,
                 QualityBadge = specBadge,
+                HasChineseSubtitle = hasChineseSub,
+                IsForeignLanguage = isForeignLang,
                 AnniversaryNote = CalendarContext.ComputeAnniversaryNote(premiereUtc, item.ProductionYear, todayLocal),
                 IsPlayed = isPlayed,
             };
@@ -1095,31 +1305,98 @@ namespace Emby.DailyPicks.Services
             return false;
         }
 
-        private static (double Score, string Badge) DetectQualitySpec(BaseItem item, List<string> tags)
+        /// <summary>
+        /// Reads real Emby MediaStreams (DOVI/HDR10+/HDR10, AV1/HEVC, TrueHD/Atmos, Chinese subtitle readiness)
+        /// with safe fallback to path/tag heuristics when streams are absent (e.g. Series containers or unprobed .strm).
+        /// </summary>
+        private static (double Score, string Badge, bool HasChineseSub, bool IsForeignLang) DetectMediaStreamSpec(
+            BaseItem item,
+            List<string> tags,
+            List<string> locations,
+            bool probeMediaStreams)
         {
             var path = (item.Path ?? string.Empty).ToLowerInvariant();
             var tagSet = new HashSet<string>(tags ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
             var badges = new List<string>();
             var score = 0.0;
+            var has4K = false;
+            var hasDovi = false;
+            var hasHdr = false;
+            var hasAtmos = false;
+            var hasChineseSub = false;
+            var hasChineseAudio = false;
+            var hasAnyAudio = false;
 
-            if (item.Width >= 3800 || path.Contains("2160p") || path.Contains("4k") || tagSet.Contains("4K"))
+            if (probeMediaStreams && !(item is Series))
+            {
+                try
+                {
+                    var streams = item.GetMediaStreams();
+                    if (streams != null && streams.Count > 0)
+                    {
+                        foreach (var s in streams)
+                        {
+                            if (s == null) continue;
+                            if (s.Type == MediaStreamType.Video)
+                            {
+                                if ((s.Width.HasValue && s.Width.Value >= 3800) || item.Width >= 3800) has4K = true;
+                                if (s.ExtendedVideoType == ExtendedVideoTypes.DolbyVision ||
+                                    (!string.IsNullOrEmpty(s.VideoRange) && s.VideoRange.IndexOf("Dolby", StringComparison.OrdinalIgnoreCase) >= 0))
+                                {
+                                    hasDovi = true;
+                                }
+                                else if (s.ExtendedVideoType == ExtendedVideoTypes.Hdr10 ||
+                                         s.ExtendedVideoType == ExtendedVideoTypes.Hdr10Plus ||
+                                         s.ExtendedVideoType == ExtendedVideoTypes.HyperLogGamma ||
+                                         (!string.IsNullOrEmpty(s.VideoRange) && s.VideoRange.IndexOf("HDR", StringComparison.OrdinalIgnoreCase) >= 0))
+                                {
+                                    hasHdr = true;
+                                }
+                            }
+                            else if (s.Type == MediaStreamType.Audio)
+                            {
+                                hasAnyAudio = true;
+                                var title = (s.DisplayTitle ?? s.Title ?? string.Empty).ToLowerInvariant();
+                                var codec = (s.Codec ?? string.Empty).ToLowerInvariant();
+                                if (title.Contains("atmos") || title.Contains("dts:x") ||
+                                    ((codec == "truehd" || codec == "dts") && (s.Channels ?? 0) >= 6))
+                                {
+                                    hasAtmos = true;
+                                }
+
+                                if (IsChineseLanguage(s.Language, s.DisplayLanguage, s.Title)) hasChineseAudio = true;
+                            }
+                            else if (s.Type == MediaStreamType.Subtitle)
+                            {
+                                if (IsChineseLanguage(s.Language, s.DisplayLanguage, s.Title)) hasChineseSub = true;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fall back cleanly to path/tag heuristics
+                }
+            }
+
+            if (has4K || item.Width >= 3800 || path.Contains("2160p") || path.Contains("4k") || tagSet.Contains("4K"))
             {
                 score += 0.45;
                 badges.Add("4K");
             }
 
-            if (path.Contains("dovi") || path.Contains("dv.") || path.Contains("dolby") || tagSet.Contains("杜比视界"))
+            if (hasDovi || path.Contains("dovi") || path.Contains("dv.") || path.Contains("dolby") || tagSet.Contains("杜比视界"))
             {
                 score += 0.30;
                 badges.Add("杜比视界");
             }
-            else if (path.Contains("hdr") || tagSet.Contains("HDR"))
+            else if (hasHdr || path.Contains("hdr") || tagSet.Contains("HDR"))
             {
                 score += 0.20;
                 badges.Add("HDR");
             }
 
-            if (path.Contains("atmos") || tagSet.Contains("全景声"))
+            if (hasAtmos || path.Contains("atmos") || tagSet.Contains("全景声"))
             {
                 score += 0.15;
                 badges.Add("全景声");
@@ -1128,79 +1405,135 @@ namespace Emby.DailyPicks.Services
             if (tagSet.Contains("LTX-中字") || tagSet.Contains("精修字幕"))
             {
                 score += 0.25;
+                hasChineseSub = true;
                 badges.Add(tagSet.Contains("LTX-中字") ? "LTX-中字" : "精修字幕");
             }
+            else if (path.Contains("-c.") || path.Contains("中字") || ChineseWordTokenRe.IsMatch(path))
+            {
+                hasChineseSub = true;
+            }
 
-            return (Math.Min(1.0, score), string.Join("/", badges));
+            var reg = CalendarContext.NormalizeRegion(locations);
+            var isChineseOrigin = string.Equals(reg, "华语", StringComparison.Ordinal);
+            var isForeignLang = hasAnyAudio && !hasChineseAudio && !isChineseOrigin;
+
+            return (Math.Min(1.0, score), string.Join("/", badges), hasChineseSub || hasChineseAudio || isChineseOrigin, isForeignLang);
         }
 
-        private void AnnotateBirthdayPeople(List<CandidateItem> candidates, DateTime todayLocal)
+        private static bool IsChineseLanguage(string lang, string displayLang, string title)
+        {
+            if (!string.IsNullOrWhiteSpace(lang))
+            {
+                var l = lang.Trim().ToLowerInvariant();
+                if (ChineseIsoCodes.Contains(l)) return true;
+            }
+
+            var meta = $"{displayLang} {title}".ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(meta)) return false;
+            return meta.Contains("chinese") || meta.Contains("中文") || meta.Contains("简体") ||
+                   meta.Contains("繁体") || meta.Contains("中字") || meta.Contains("中英") ||
+                   meta.Contains("国语") || meta.Contains("粤语") || meta.Contains("双语") ||
+                   ChineseWordTokenRe.IsMatch(meta);
+        }
+
+        private void AnnotateBirthdayPeople(List<CandidateItem> candidates, DateTime todayLocal, BatchRunCache batchCache)
         {
             if (candidates == null || candidates.Count == 0) return;
             try
             {
-                var candidateNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var c in candidates)
+                if (batchCache.BirthdayPersonNames == null)
                 {
-                    if (c.People == null) continue;
-                    foreach (var p in c.People.Take(3))
+                    var persons = _libraryManager.GetItemList(new InternalItemsQuery
                     {
-                        if (!string.IsNullOrWhiteSpace(p)) candidateNames.Add(p);
+                        IncludeItemTypes = new[] { "Person" },
+                        Recursive = true,
+                    }) ?? Array.Empty<BaseItem>();
+
+                    var bNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var p in persons)
+                    {
+                        if (p == null || string.IsNullOrWhiteSpace(p.Name) || !p.PremiereDate.HasValue) continue;
+                        if (CalendarContext.IsBirthdayNear(p.PremiereDate.Value.DateTime, todayLocal, windowDays: 3))
+                        {
+                            bNames.Add(p.Name.Trim());
+                        }
                     }
+
+                    batchCache.BirthdayPersonNames = bNames;
                 }
 
-                if (candidateNames.Count == 0) return;
-
-                var persons = _libraryManager.GetItemList(new InternalItemsQuery
-                {
-                    IncludeItemTypes = new[] { "Person" },
-                    Recursive = true,
-                }) ?? Array.Empty<BaseItem>();
-
-                var birthdayNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var p in persons)
-                {
-                    if (p == null || string.IsNullOrWhiteSpace(p.Name) || !p.PremiereDate.HasValue) continue;
-                    var nm = p.Name.Trim();
-                    if (!candidateNames.Contains(nm)) continue;
-                    if (CalendarContext.IsBirthdayNear(p.PremiereDate.Value.DateTime, todayLocal, windowDays: 3))
-                    {
-                        birthdayNames.Add(nm);
-                    }
-                }
-
-                if (birthdayNames.Count == 0) return;
+                if (batchCache.BirthdayPersonNames.Count == 0) return;
 
                 foreach (var c in candidates)
                 {
                     if (c.People == null) continue;
-                    var hit = c.People.Take(3).FirstOrDefault(p => birthdayNames.Contains(p));
+                    var hit = c.People.Take(4).FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && batchCache.BirthdayPersonNames.Contains(p.Trim()));
                     if (!string.IsNullOrEmpty(hit))
                     {
-                        c.BirthdayPersonNote = $"🎂 主演/导演本周生日({hit})";
+                        c.BirthdayPersonNote = $"🎂 主创本周生日({hit})";
                     }
                 }
             }
             catch
             {
-                // Best-effort easter egg; never fail curation
+                // Best-effort easter egg
             }
+        }
+
+        private static HashSet<string> ParseNormalizedUserIds(string csv)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in SelectionEngine.ParseCsvSet(csv))
+            {
+                var norm = NormalizeUserId(raw);
+                if (!string.IsNullOrEmpty(norm)) set.Add(norm);
+            }
+
+            return set;
+        }
+
+        private static List<CandidateItem> ExtractRecentFinished(
+            PickRule rule,
+            List<CandidateItem> profileContext,
+            List<UserInteraction> interactions,
+            DateTime nowUtc)
+        {
+            var coupleUids = ParseNormalizedUserIds(rule?.CoupleUserIds);
+            if (coupleUids.Count >= 2)
+            {
+                return ExtractRecentFinishedForUsers(coupleUids, profileContext, interactions, nowUtc);
+            }
+
+            return ExtractRecentFinished(rule?.ProfileUserId, profileContext, interactions, nowUtc);
         }
 
         private static List<CandidateItem> ExtractRecentFinished(
             string profileUserId,
             List<CandidateItem> profileContext,
             List<UserInteraction> interactions,
-            DateTime todayUtc)
+            DateTime nowUtc)
+        {
+            var normProfile = NormalizeUserId(profileUserId);
+            var targetSet = !string.IsNullOrEmpty(normProfile)
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { normProfile }
+                : null;
+            return ExtractRecentFinishedForUsers(targetSet, profileContext, interactions, nowUtc);
+        }
+
+        private static List<CandidateItem> ExtractRecentFinishedForUsers(
+            HashSet<string> targetUserIds,
+            List<CandidateItem> profileContext,
+            List<UserInteraction> interactions,
+            DateTime nowUtc)
         {
             if (profileContext == null || interactions == null || interactions.Count == 0)
             {
                 return new List<CandidateItem>();
             }
 
-            var byId = profileContext.ToDictionary(c => c.InternalId);
-            var cutoff = todayUtc.AddDays(-14);
-            var singleUser = !string.IsNullOrWhiteSpace(profileUserId);
+            var byId = BuildSafeDict(profileContext);
+            var cutoff = nowUtc.AddDays(-14);
+            var filterUsers = targetUserIds != null && targetUserIds.Count > 0;
 
             return interactions
                 .Where(x => x != null
@@ -1208,7 +1541,7 @@ namespace Emby.DailyPicks.Services
                             && x.LastPlayedDateUtc.HasValue
                             && x.LastPlayedDateUtc.Value >= cutoff
                             && byId.ContainsKey(x.ItemInternalId)
-                            && (!singleUser || string.Equals(x.UserId, profileUserId, StringComparison.OrdinalIgnoreCase)))
+                            && (!filterUsers || targetUserIds.Contains(NormalizeUserId(x.UserId))))
                 .OrderByDescending(x => x.LastPlayedDateUtc.Value)
                 .Select(x => x.ItemInternalId)
                 .Distinct()
@@ -1219,32 +1552,22 @@ namespace Emby.DailyPicks.Services
 
         private static string BuildCleanOverviewSnippet(string rawOverview)
         {
-            if (string.IsNullOrWhiteSpace(rawOverview))
-            {
-                return string.Empty;
-            }
+            if (string.IsNullOrWhiteSpace(rawOverview)) return string.Empty;
 
             var s = rawOverview.Trim();
-            // Strip injected AI review block if present so LLM focuses on the original plot/synopsis
             const string sep = "\n──────────\n";
             if (s.StartsWith("【AI影评】", StringComparison.Ordinal))
             {
                 var idx = s.IndexOf(sep, StringComparison.Ordinal);
-                if (idx >= 0)
-                {
-                    s = s.Substring(idx + sep.Length).Trim();
-                }
+                if (idx >= 0) s = s.Substring(idx + sep.Length).Trim();
             }
 
-            return s.Length <= 160 ? s : s.Substring(0, 160);
+            return LlmCurator.TrimSnippet(s, 160);
         }
 
         private static void PopulateGlobalPlayCounts(List<CandidateItem> candidates, List<UserInteraction> interactions)
         {
-            if (candidates == null || interactions == null || interactions.Count == 0)
-            {
-                return;
-            }
+            if (candidates == null || interactions == null || interactions.Count == 0) return;
 
             var counts = new Dictionary<long, int>();
             foreach (var x in interactions)
@@ -1257,10 +1580,7 @@ namespace Emby.DailyPicks.Services
 
             foreach (var c in candidates)
             {
-                if (counts.TryGetValue(c.InternalId, out var gp))
-                {
-                    c.GlobalPlayUsers = gp;
-                }
+                if (counts.TryGetValue(c.InternalId, out var gp)) c.GlobalPlayUsers = gp;
             }
         }
 
@@ -1274,14 +1594,19 @@ namespace Emby.DailyPicks.Services
                 return new List<CandidateItem>();
             }
 
-            var byId = profileContext.ToDictionary(c => c.InternalId);
-            var singleUser = !string.IsNullOrWhiteSpace(rule.ProfileUserId);
+            var byId = BuildSafeDict(profileContext);
+            var coupleUids = ParseNormalizedUserIds(rule?.CoupleUserIds);
+            var normProfile = NormalizeUserId(rule?.ProfileUserId);
+            var filterCouple = coupleUids.Count >= 2;
+            var singleUser = !filterCouple && !string.IsNullOrEmpty(normProfile);
             var itemWeight = new Dictionary<long, double>();
 
             foreach (var x in interactions)
             {
                 if (x == null || !byId.ContainsKey(x.ItemInternalId)) continue;
-                if (singleUser && !string.Equals(x.UserId, rule.ProfileUserId, StringComparison.OrdinalIgnoreCase)) continue;
+                var xUid = NormalizeUserId(x.UserId);
+                if (filterCouple && !coupleUids.Contains(xUid)) continue;
+                if (singleUser && !string.Equals(xUid, normProfile, StringComparison.OrdinalIgnoreCase)) continue;
                 var w = (x.IsFavorite ? 5.0 : 0.0) + (x.PlayCount >= 2 ? 3.0 : (x.Played ? 1.5 : 0.0));
                 if (w > 0)
                 {
@@ -1298,13 +1623,16 @@ namespace Emby.DailyPicks.Services
 
         private async Task<Dictionary<string, UserPickSlate>> ComputePerUserSlatesAsync(
             PickRule rule,
+            string fingerprint,
             List<CandidateItem> candidates,
             List<CandidateItem> profileContext,
             List<UserInteraction> interactions,
-            Dictionary<string, Dictionary<long, string>> seriesCatchupByUser,
+            Dictionary<string, Dictionary<long, (int PlayedCount, string Note)>> seriesCatchupByUser,
             ExternalContextInfo externalContext,
+            TfIdfCorpus sharedCorpus,
             Dictionary<string, UserPickSlate> prevUserPicks,
             DateTime todayLocal,
+            DateTime nowUtc,
             bool forceRotate,
             LlmSettings llmSettings,
             CancellationToken cancellationToken)
@@ -1315,23 +1643,18 @@ namespace Emby.DailyPicks.Services
                 return result;
             }
 
-            var candidateById = candidates.ToDictionary(c => c.InternalId);
-
-            // Group played items, nostalgia rewatch favorites (>=365d old), upgrade rewatch favorites (4K/HDR/sub upgraded after watch), and active users
+            var candidateById = BuildSafeDict(candidates);
             var playedByUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
             var nostalgiaByUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
             var upgradeRewatchByUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
             var activeUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var rewatchCutoffUtc = DateTime.UtcNow.AddDays(-365);
+            var rewatchCutoffUtc = nowUtc.AddDays(-365);
 
             foreach (var x in interactions)
             {
                 if (x == null || string.IsNullOrWhiteSpace(x.UserId)) continue;
                 var uid = NormalizeUserId(x.UserId);
-                if (x.IsFavorite || x.Played || x.PlayCount > 0)
-                {
-                    activeUsers.Add(uid);
-                }
+                if (x.IsFavorite || x.Played || x.PlayCount > 0) activeUsers.Add(uid);
 
                 if (x.Played)
                 {
@@ -1345,7 +1668,6 @@ namespace Emby.DailyPicks.Services
 
                     if (rule.EnableRichDimensions && rule.AllowNostalgiaRewatch && x.IsFavorite && x.LastPlayedDateUtc.HasValue)
                     {
-                        // v5.0 Dim 3: Upgrade / Remaster Rewatch (favorited item upgraded to 4K/DV/HDR/LTX-sub AFTER last watch)
                         if (candidateById.TryGetValue(x.ItemInternalId, out var cand) &&
                             cand.QualitySpecScore >= 0.45 &&
                             cand.DateCreatedUtc.HasValue &&
@@ -1381,152 +1703,193 @@ namespace Emby.DailyPicks.Services
                 : targetCount;
 
             var dictLock = new object();
-            var sem = new SemaphoreSlim(useUserLlm ? 3 : 6);
-            var tasks = new List<Task>(activeUsers.Count);
-
-            foreach (var uid in activeUsers)
+            var consecutiveHardLlmErrors = 0;
+            using (var sem = new SemaphoreSlim(useUserLlm ? 3 : 6))
             {
-                var capturedUid = uid;
-                tasks.Add(Task.Run(async () =>
+                var tasks = new List<Task>(activeUsers.Count);
+                foreach (var uid in activeUsers)
                 {
-                    await sem.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    try
+                    var capturedUid = uid;
+                    tasks.Add(Task.Run(async () =>
                     {
-                        UserPickSlate prevSlate = null;
-                        if (prevUserPicks != null)
+                        await sem.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        try
                         {
-                            prevUserPicks.TryGetValue(capturedUid, out prevSlate);
-                        }
+                            UserPickSlate prevSlate = null;
+                            prevUserPicks?.TryGetValue(capturedUid, out prevSlate);
 
-                        // Keep today's cached slate if already computed today (and already LLM-curated when requested)
-                        if (!forceRotate &&
-                            prevSlate != null &&
-                            string.Equals(prevSlate.LastDate, todayStr, StringComparison.Ordinal) &&
-                            prevSlate.ItemIds != null &&
-                            prevSlate.ItemIds.Count >= Math.Min(targetCount, 10) &&
-                            (!useUserLlm || prevSlate.UsedLlm))
-                        {
-                            lock (dictLock)
+                            var slateConfigOk = prevSlate != null &&
+                                                (string.IsNullOrEmpty(prevSlate.ConfigFingerprint) ||
+                                                 string.Equals(prevSlate.ConfigFingerprint, fingerprint, StringComparison.Ordinal));
+                            var slateLlmOk = !useUserLlm ||
+                                             (prevSlate != null && (prevSlate.UsedLlm || string.Equals(prevSlate.LlmAttemptedDate, todayStr, StringComparison.Ordinal)));
+
+                            if (!forceRotate &&
+                                slateConfigOk &&
+                                slateLlmOk &&
+                                prevSlate != null &&
+                                string.Equals(prevSlate.LastDate, todayStr, StringComparison.Ordinal) &&
+                                prevSlate.ItemIds != null &&
+                                prevSlate.ItemIds.Count >= Math.Min(targetCount, 10))
                             {
-                                result[capturedUid] = prevSlate;
+                                lock (dictLock) result[capturedUid] = prevSlate;
+                                return;
                             }
 
-                            return;
-                        }
+                            var playedSet = playedByUser.TryGetValue(capturedUid, out var ps) ? ps : null;
+                            var nostalgiaSet = nostalgiaByUser.TryGetValue(capturedUid, out var ns) ? ns : null;
+                            var upgradeSet = upgradeRewatchByUser.TryGetValue(capturedUid, out var us) ? us : null;
+                            var userCatchups = (seriesCatchupByUser != null && seriesCatchupByUser.TryGetValue(capturedUid, out var cu)) ? cu : null;
 
-                        var playedSet = playedByUser.TryGetValue(capturedUid, out var ps) ? ps : null;
-                        var nostalgiaSet = nostalgiaByUser.TryGetValue(capturedUid, out var ns) ? ns : null;
-                        var upgradeSet = upgradeRewatchByUser.TryGetValue(capturedUid, out var us) ? us : null;
-                        var userCatchups = (seriesCatchupByUser != null && seriesCatchupByUser.TryGetValue(capturedUid, out var cu)) ? cu : null;
+                            var basePool = (playedSet != null && playedSet.Count > 0)
+                                ? candidates.Where(c =>
+                                    !playedSet.Contains(c.InternalId)
+                                    || (nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId))
+                                    || (upgradeSet != null && upgradeSet.Contains(c.InternalId))).ToList()
+                                : candidates;
+                            var sourcePool = basePool.Count >= Math.Min(targetCount, 10) ? basePool : candidates;
 
-                        var basePool = (playedSet != null && playedSet.Count > 0)
-                            ? candidates.Where(c =>
-                                !playedSet.Contains(c.InternalId)
-                                || (nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId))
-                                || (upgradeSet != null && upgradeSet.Contains(c.InternalId))).ToList()
-                            : candidates;
-                        var sourcePool = basePool.Count >= Math.Min(targetCount, 10) ? basePool : candidates;
-                        // Shallow clone candidates per user so concurrent per-user flags never race
-                        var userPool = sourcePool.Select(c =>
-                        {
-                            string catchupNote = null;
-                            var isCatchup = userCatchups != null && userCatchups.TryGetValue(c.InternalId, out catchupNote);
-                            return CloneCandidate(
-                                c,
-                                isNostalgiaRewatch: nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId),
-                                isUpgradeRewatch: upgradeSet != null && upgradeSet.Contains(c.InternalId),
-                                isSeriesCatchup: isCatchup,
-                                seriesCatchupNote: catchupNote ?? string.Empty);
-                        }).ToList();
-
-                        var userRule = CloneRuleWithCount(rule, recallCount);
-                        userRule.Id = $"{rule.Id}:u:{capturedUid}";
-                        userRule.SelectionMode = "SmartTaste";
-                        userRule.ProfileUserId = capturedUid;
-                        userRule.ExcludePlayedForUserId = string.Empty; // Already excluded via userPool
-                        userRule.UseLlm = false;
-
-                        var prevHist = prevSlate != null
-                            ? new RuleHistory
+                            var userPool = sourcePool.Select(c =>
                             {
-                                LastDate = prevSlate.LastDate ?? string.Empty,
-                                TodayItemIds = prevSlate.ItemIds ?? new List<long>(),
-                                RecentKeys = prevSlate.RecentKeys ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-                            }
-                            : null;
-
-                        // Force fresh selection when upgrading today's non-LLM slate to LLM
-                        var needUpgradeToLlm = useUserLlm && (prevSlate == null || !prevSlate.UsedLlm);
-                        var sel = SelectionEngine.SelectDailyItems(
-                            userRule,
-                            userPool,
-                            prevHist,
-                            todayLocal,
-                            forceRotate || needUpgradeToLlm,
-                            customSeed: null,
-                            profileContextItems: profileContext,
-                            interactions: interactions,
-                            externalContext: externalContext);
-
-                        var finalItems = sel.Selected;
-                        var usedLlm = false;
-                        var userTheme = string.Empty;
-
-                        if (useUserLlm && finalItems.Count > 0)
-                        {
-                            try
-                            {
-                                var userSeeds = ExtractTasteSeeds(userRule, profileContext, interactions);
-                                var userRecent = rule.EnableRichDimensions
-                                    ? ExtractRecentFinished(capturedUid, profileContext, interactions, DateTime.UtcNow)
-                                    : null;
-                                var prompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext);
-                                var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, prompt, cancellationToken)
-                                    .ConfigureAwait(false);
-                                if (llmResp.Success)
+                                var clone = c.ShallowCloneForScoring();
+                                clone.IsNostalgiaRewatch = nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId);
+                                clone.IsUpgradeRewatch = upgradeSet != null && upgradeSet.Contains(c.InternalId);
+                                if (userCatchups != null && userCatchups.TryGetValue(c.InternalId, out var cInfo))
                                 {
-                                    var curated = LlmCurator.ParseAndValidate(llmResp.Content, rule, finalItems, targetCount);
-                                    if (curated != null && curated.Selected.Count > 0)
+                                    clone.IsSeriesCatchup = true;
+                                    clone.UserPlayedEpisodeCount = cInfo.PlayedCount;
+                                    clone.SeriesCatchupNote = cInfo.Note;
+                                }
+
+                                return clone;
+                            }).ToList();
+
+                            var userRule = CloneRuleWithCount(rule, recallCount);
+                            userRule.Id = $"{rule.Id}:u:{capturedUid}";
+                            userRule.SelectionMode = "SmartTaste";
+                            userRule.ProfileUserId = capturedUid;
+                            userRule.CoupleUserIds = string.Empty;
+                            userRule.ExcludePlayedForUserId = string.Empty;
+                            userRule.UseLlm = false;
+
+                            var prevHist = prevSlate != null
+                                ? new RuleHistory
+                                {
+                                    LastDate = prevSlate.LastDate ?? string.Empty,
+                                    ConfigFingerprint = prevSlate.ConfigFingerprint ?? string.Empty,
+                                    TodayItemIds = prevSlate.ItemIds ?? new List<long>(),
+                                    RecentKeys = prevSlate.RecentKeys ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                                }
+                                : null;
+
+                            var needUpgradeToLlm = useUserLlm && (prevSlate == null || !prevSlate.UsedLlm);
+                            var sel = SelectionEngine.SelectDailyItems(
+                                userRule,
+                                userPool,
+                                prevHist,
+                                todayLocal,
+                                forceRotate || needUpgradeToLlm || !slateConfigOk,
+                                customSeed: null,
+                                profileContextItems: profileContext,
+                                interactions: interactions,
+                                externalContext: externalContext,
+                                nowUtcOverride: nowUtc,
+                                sharedCorpus: sharedCorpus);
+
+                            var finalItems = sel.Selected;
+                            var usedLlm = false;
+                            var llmAttemptedDate = string.Empty;
+                            var userTheme = string.Empty;
+
+                            if (useUserLlm && finalItems.Count > 0 && Volatile.Read(ref consecutiveHardLlmErrors) < 2)
+                            {
+                                llmAttemptedDate = todayStr;
+                                try
+                                {
+                                    var userSeeds = ExtractTasteSeeds(userRule, profileContext, interactions);
+                                    var userRecent = rule.EnableRichDimensions
+                                        ? ExtractRecentFinished(capturedUid, profileContext, interactions, nowUtc)
+                                        : null;
+                                    var prompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext);
+                                    var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, prompt, cancellationToken)
+                                        .ConfigureAwait(false);
+                                    if (llmResp.Success)
                                     {
-                                        finalItems = curated.Selected;
-                                        usedLlm = true;
-                                        userTheme = curated.Theme ?? string.Empty;
+                                        Interlocked.Exchange(ref consecutiveHardLlmErrors, 0);
+                                        var curated = LlmCurator.ParseAndValidate(llmResp.Content, rule, finalItems, targetCount);
+                                        if (curated != null && curated.Selected.Count > 0)
+                                        {
+                                            finalItems = curated.Selected;
+                                            usedLlm = true;
+                                            userTheme = curated.Theme ?? string.Empty;
+                                        }
+                                    }
+                                    else if (!string.IsNullOrEmpty(llmResp.Error) &&
+                                             (llmResp.Error.Contains("401") || llmResp.Error.Contains("403") ||
+                                              llmResp.Error.Contains("连接失败") || llmResp.Error.Contains("超时")))
+                                    {
+                                        Interlocked.Increment(ref consecutiveHardLlmErrors);
                                     }
                                 }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger.Warn("DailyPicks [{0}] per-user LLM failed for {1}: {2}", rule.Name, capturedUid, ex.Message);
+                                }
                             }
-                            catch (Exception ex)
+
+                            if (finalItems.Count > targetCount) finalItems = finalItems.Take(targetCount).ToList();
+
+                            var updatedHist = RebuildHistoryForFinalSelection(prevHist, finalItems, todayLocal, nowUtc, rule.CooldownDays, fingerprint);
+                            lock (dictLock)
                             {
-                                _logger.Warn("DailyPicks [{0}] per-user LLM failed for {1}: {2}", rule.Name, capturedUid, ex.Message);
+                                result[capturedUid] = new UserPickSlate
+                                {
+                                    LastDate = todayStr,
+                                    ConfigFingerprint = fingerprint,
+                                    UsedLlm = usedLlm,
+                                    LlmAttemptedDate = llmAttemptedDate,
+                                    Theme = userTheme,
+                                    ItemIds = finalItems.Select(s => s.InternalId).ToList(),
+                                    RecentKeys = updatedHist.RecentKeys,
+                                };
                             }
                         }
-
-                        if (finalItems.Count > targetCount)
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                         {
-                            finalItems = finalItems.Take(targetCount).ToList();
+                            throw;
                         }
-
-                        var updatedHist = RebuildHistoryForFinalSelection(prevHist, finalItems, todayLocal, rule.CooldownDays);
-                        lock (dictLock)
+                        catch (Exception ex)
                         {
-                            result[capturedUid] = new UserPickSlate
-                            {
-                                LastDate = todayStr,
-                                UsedLlm = usedLlm,
-                                Theme = userTheme,
-                                ItemIds = finalItems.Select(s => s.InternalId).ToList(),
-                                RecentKeys = updatedHist.RecentKeys,
-                            };
+                            // Isolate per-user failure so other users' LLM slates are never discarded!
+                            _logger.Warn("DailyPicks [{0}] per-user slate failed for {1}: {2}", rule.Name, capturedUid, ex.Message);
                         }
-                    }
-                    finally
-                    {
-                        sem.Release();
-                    }
-                }, cancellationToken));
+                        finally
+                        {
+                            sem.Release();
+                        }
+                    }, cancellationToken));
+                }
+
+                await Task.WhenAll(tasks).ConfigureAwait(false);
             }
 
-            await Task.WhenAll(tasks).ConfigureAwait(false);
             return result;
+        }
+
+        private static Dictionary<long, CandidateItem> BuildSafeDict(IEnumerable<CandidateItem> items)
+        {
+            var dict = new Dictionary<long, CandidateItem>();
+            if (items == null) return dict;
+            foreach (var it in items)
+            {
+                if (it != null && it.InternalId > 0) dict[it.InternalId] = it;
+            }
+
+            return dict;
         }
 
         private static PickRule CloneRuleWithCount(PickRule src, int newCount)
@@ -1540,6 +1903,7 @@ namespace Emby.DailyPicks.Services
                 PlaylistUserId = src.PlaylistUserId,
                 MediaTypes = src.MediaTypes,
                 LibraryIds = src.LibraryIds,
+                LibraryArchetype = src.LibraryArchetype,
                 MinRating = src.MinRating,
                 MinYear = src.MinYear,
                 MaxYear = src.MaxYear,
@@ -1554,6 +1918,7 @@ namespace Emby.DailyPicks.Services
                 MaxPerLeadPerson = src.MaxPerLeadPerson,
                 SelectionMode = src.SelectionMode,
                 ProfileUserId = src.ProfileUserId,
+                CoupleUserIds = src.CoupleUserIds,
                 MovieRatioPercent = src.MovieRatioPercent,
                 DiversityStrength = src.DiversityStrength,
                 ExplorationPercent = src.ExplorationPercent,
@@ -1568,72 +1933,13 @@ namespace Emby.DailyPicks.Services
             };
         }
 
-        private static CandidateItem CloneCandidate(
-            CandidateItem c,
-            bool isNostalgiaRewatch,
-            bool isUpgradeRewatch,
-            bool isSeriesCatchup,
-            string seriesCatchupNote)
-        {
-            return new CandidateItem
-            {
-                InternalId = c.InternalId,
-                Name = c.Name,
-                MediaType = c.MediaType,
-                TmdbKey = c.TmdbKey,
-                CommunityRating = c.CommunityRating,
-                CriticRating = c.CriticRating,
-                VoteCount = c.VoteCount,
-                HasReviewCorroboration = c.HasReviewCorroboration,
-                EffectiveRating = null,
-                IsLowVoteOutlier = false,
-                ProductionYear = c.ProductionYear,
-                PremiereDateUtc = c.PremiereDateUtc,
-                DateCreatedUtc = c.DateCreatedUtc,
-                RuntimeMinutes = c.RuntimeMinutes,
-                Genres = c.Genres,
-                Tags = c.Tags,
-                Studios = c.Studios,
-                People = c.People,
-                ProductionLocations = c.ProductionLocations,
-                Region = c.Region,
-                LeadPerson = c.LeadPerson,
-                DedupKey = c.DedupKey,
-                OverviewSnippet = c.OverviewSnippet,
-                OverviewLength = c.OverviewLength,
-                QualitySpecScore = c.QualitySpecScore,
-                QualityBadge = c.QualityBadge,
-                GlobalPlayUsers = c.GlobalPlayUsers,
-                GlobalFavoriteUsers = c.GlobalFavoriteUsers,
-                RecentPeerPlayUsers = c.RecentPeerPlayUsers,
-                AnniversaryNote = c.AnniversaryNote,
-                BirthdayPersonNote = c.BirthdayPersonNote,
-                FranchiseKey = c.FranchiseKey,
-                FranchiseName = c.FranchiseName,
-                FranchiseOrder = c.FranchiseOrder,
-                IsFranchiseNext = false,
-                IsFranchiseSpoiler = false,
-                FilmographyGapCreator = string.Empty,
-                IsDustyGem = c.IsDustyGem,
-                IsCultGem = c.IsCultGem,
-                IsNostalgiaRewatch = isNostalgiaRewatch,
-                IsUpgradeRewatch = isUpgradeRewatch,
-                IsPostBingeMatch = false,
-                IsSeasonalMemoryMatch = false,
-                IsAntiBubbleWildcard = false,
-                WildcardReason = string.Empty,
-                IsSeriesCatchup = isSeriesCatchup,
-                SeriesCatchupNote = seriesCatchupNote ?? string.Empty,
-                IsTmdbTrending = false,
-                IsPlayed = c.IsPlayed,
-            };
-        }
-
         private static RuleHistory RebuildHistoryForFinalSelection(
             RuleHistory prevHistory,
             List<CandidateItem> finalSelected,
             DateTime todayLocal,
-            int cooldownDays)
+            DateTime nowUtc,
+            int cooldownDays,
+            string fingerprint)
         {
             var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var cutoffStr = cooldownDays > 0
@@ -1647,7 +1953,7 @@ namespace Emby.DailyPicks.Services
                 {
                     if (!string.IsNullOrEmpty(kv.Key) &&
                         !string.IsNullOrEmpty(kv.Value) &&
-                        string.Compare(kv.Value, cutoffStr, StringComparison.Ordinal) >= 0)
+                        string.Compare(kv.Value, cutoffStr, StringComparison.Ordinal) > 0)
                     {
                         recent[kv.Key] = kv.Value;
                     }
@@ -1666,8 +1972,9 @@ namespace Emby.DailyPicks.Services
             return new RuleHistory
             {
                 LastDate = todayStr,
-                LastUpdatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+                LastUpdatedUtc = nowUtc.ToString("o", CultureInfo.InvariantCulture),
                 LastTargetId = prevHistory?.LastTargetId ?? string.Empty,
+                ConfigFingerprint = fingerprint,
                 TodayItemIds = finalSelected?.Select(x => x.InternalId).ToList() ?? new List<long>(),
                 RecentKeys = recent,
             };
@@ -1679,50 +1986,36 @@ namespace Emby.DailyPicks.Services
             try
             {
                 var people = _libraryManager.GetItemPeople(item);
-                if (people == null || people.Count == 0)
-                {
-                    return result;
-                }
+                if (people == null || people.Count == 0) return result;
 
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                // Top 4 actors first (first actor becomes LeadPerson)
+                // Top 4 Actors (index 0 becomes LeadPerson)
                 foreach (var p in people)
                 {
-                    if (p == null || string.IsNullOrWhiteSpace(p.Name) || p.Type != PersonType.Actor)
-                    {
-                        continue;
-                    }
-
+                    if (p == null || string.IsNullOrWhiteSpace(p.Name) || p.Type != PersonType.Actor) continue;
                     var name = p.Name.Trim();
                     if (seen.Add(name))
                     {
                         result.Add(name);
-                        if (result.Count >= 4)
-                        {
-                            break;
-                        }
+                        if (result.Count >= 4) break;
                     }
                 }
 
-                // Also add primary Director for rich taste-profile / MMR feature vector
-                var director = people.FirstOrDefault(p =>
-                    p != null &&
-                    !string.IsNullOrWhiteSpace(p.Name) &&
-                    p.Type == PersonType.Director);
-                if (director != null && seen.Add(director.Name.Trim()))
+                // Behind-the-scenes soul creators: Director, Composer, Writer (powers Bridge Film & Auteur/Anime profiles!)
+                foreach (var role in new[] { PersonType.Director, PersonType.Composer, PersonType.Writer })
                 {
-                    result.Add(director.Name.Trim());
+                    var match = people.FirstOrDefault(p => p != null && !string.IsNullOrWhiteSpace(p.Name) && p.Type == role);
+                    if (match != null && seen.Add(match.Name.Trim()))
+                    {
+                        result.Add(match.Name.Trim());
+                    }
                 }
 
-                // Fallback for documentaries/series without actors or directors
                 if (result.Count == 0)
                 {
                     var any = people.FirstOrDefault(p => p != null && !string.IsNullOrWhiteSpace(p.Name));
-                    if (any != null)
-                    {
-                        result.Add(any.Name.Trim());
-                    }
+                    if (any != null) result.Add(any.Name.Trim());
                 }
             }
             catch
@@ -1738,7 +2031,7 @@ namespace Emby.DailyPicks.Services
             var mediaType = item.GetType().Name;
             if (item.ProviderIds != null && item.ProviderIds.Count > 0)
             {
-                foreach (var prov in new[] { "Tmdb", "Imdb", "Tvdb", "MetaTube" })
+                foreach (var prov in DedupProviders)
                 {
                     if (item.ProviderIds.TryGetValue(prov, out var val) && !string.IsNullOrWhiteSpace(val))
                     {
@@ -1747,7 +2040,6 @@ namespace Emby.DailyPicks.Services
                 }
             }
 
-            // Fallback: normalize code prefix (e.g. "SSIS-586") or title + production year
             var cleanName = LeadingBracketTagRe.Replace(item.Name ?? string.Empty, string.Empty).Trim();
             var m = CodePrefixRe.Match(cleanName);
             if (m.Success)
@@ -1768,15 +2060,23 @@ namespace Emby.DailyPicks.Services
         private async Task<(string TargetId, int Added, int Removed)> SyncBoxSetAsync(
             PickRule rule,
             long[] wantIds,
-            string overviewText = null)
+            string prevTargetId,
+            string overviewText,
+            bool clearStaleOverview)
         {
-            var existing = FindBoxSetByName(rule.Name);
+            BoxSet existing = null;
+            if (!string.IsNullOrWhiteSpace(prevTargetId) &&
+                long.TryParse(prevTargetId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var prevId) &&
+                prevId > 0)
+            {
+                existing = _libraryManager.GetItemById(prevId) as BoxSet;
+            }
+
+            if (existing == null) existing = FindBoxSetByName(rule.Name);
+
             if (existing == null)
             {
-                if (wantIds.Length == 0)
-                {
-                    return (string.Empty, 0, 0);
-                }
+                if (wantIds.Length == 0) return (string.Empty, 0, 0);
 
                 var created = await _collectionManager.CreateCollection(new CollectionCreationOptions
                 {
@@ -1785,11 +2085,8 @@ namespace Emby.DailyPicks.Services
                     IsLocked = false,
                 }).ConfigureAwait(false);
 
-                if (!string.IsNullOrWhiteSpace(overviewText))
-                {
-                    UpdateBoxSetOverviewSafe(created, overviewText);
-                }
-
+                if (created == null) return (string.Empty, 0, 0);
+                if (!string.IsNullOrWhiteSpace(overviewText)) UpdateBoxSetOverviewSafe(created, overviewText);
                 return (created.InternalId.ToString(CultureInfo.InvariantCulture), wantIds.Length, 0);
             }
 
@@ -1802,22 +2099,27 @@ namespace Emby.DailyPicks.Services
             var currentSet = new HashSet<long>(currentChildren.Select(c => c.InternalId));
             var wantSet = new HashSet<long>(wantIds);
 
-            var toRemove = currentSet.Where(id => !wantSet.Contains(id)).ToArray();
             var toAdd = wantIds.Where(id => !currentSet.Contains(id)).ToArray();
+            var toRemove = currentSet.Where(id => !wantSet.Contains(id)).ToArray();
+
+            // Add new items BEFORE removing old items so a transient failure never leaves the BoxSet empty!
+            if (toAdd.Length > 0)
+            {
+                await _collectionManager.AddToCollection(existing.InternalId, toAdd).ConfigureAwait(false);
+            }
 
             if (toRemove.Length > 0)
             {
                 _collectionManager.RemoveFromCollection(existing, toRemove);
             }
 
-            if (toAdd.Length > 0)
-            {
-                await _collectionManager.AddToCollection(existing.InternalId, toAdd).ConfigureAwait(false);
-            }
-
             if (!string.IsNullOrWhiteSpace(overviewText))
             {
                 UpdateBoxSetOverviewSafe(existing, overviewText);
+            }
+            else if (clearStaleOverview)
+            {
+                UpdateBoxSetOverviewSafe(existing, string.Empty);
             }
 
             return (existing.InternalId.ToString(CultureInfo.InvariantCulture), toAdd.Length, toRemove.Length);
@@ -1825,14 +2127,10 @@ namespace Emby.DailyPicks.Services
 
         private void UpdateBoxSetOverviewSafe(BoxSet boxSet, string overviewText)
         {
-            if (boxSet == null || string.IsNullOrWhiteSpace(overviewText))
-            {
-                return;
-            }
-
+            if (boxSet == null || overviewText == null) return;
             try
             {
-                if (!string.Equals(boxSet.Overview, overviewText, StringComparison.Ordinal))
+                if (!string.Equals(boxSet.Overview ?? string.Empty, overviewText, StringComparison.Ordinal))
                 {
                     boxSet.Overview = overviewText;
                     _libraryManager.UpdateItem(boxSet, boxSet.GetParent(), ItemUpdateType.MetadataEdit);
@@ -1847,6 +2145,8 @@ namespace Emby.DailyPicks.Services
         private async Task<(string TargetId, int Added, int Removed)> SyncPlaylistAsync(
             PickRule rule,
             long[] wantIds,
+            string prevTargetId,
+            bool alreadySyncedToday,
             CancellationToken cancellationToken)
         {
             var owner = ResolveUser(rule.PlaylistUserId) ?? ResolveFirstAdminUser();
@@ -1855,13 +2155,19 @@ namespace Emby.DailyPicks.Services
                 throw new InvalidOperationException("未找到可用的 Emby 用户以创建或同步播放列表。");
             }
 
-            var existing = FindPlaylistByName(rule.Name);
+            Playlist existing = null;
+            if (!string.IsNullOrWhiteSpace(prevTargetId) &&
+                long.TryParse(prevTargetId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var prevId) &&
+                prevId > 0)
+            {
+                existing = _libraryManager.GetItemById(prevId) as Playlist;
+            }
+
+            if (existing == null) existing = FindPlaylistByName(rule.Name, owner);
+
             if (existing == null)
             {
-                if (wantIds.Length == 0)
-                {
-                    return (string.Empty, 0, 0);
-                }
+                if (wantIds.Length == 0) return (string.Empty, 0, 0);
 
                 var created = await _playlistManager.CreatePlaylist(new PlaylistCreationRequest
                 {
@@ -1876,28 +2182,31 @@ namespace Emby.DailyPicks.Services
             }
 
             var currentItems = existing.GetItemList(new InternalItemsQuery()) ?? Array.Empty<BaseItem>();
-            var currentItemIds = new HashSet<long>(currentItems.Select(x => x.InternalId));
-            var wantSet = new HashSet<long>(wantIds);
 
-            var entryIdsToRemove = currentItems
-                .Where(x => !wantSet.Contains(x.InternalId) && x.ListItemEntryId > 0)
+            // Prevent infinite delete/re-add churn when Playlist contains expanded Series -> Episodes on same-day fast-path!
+            if (alreadySyncedToday && currentItems.Length > 0)
+            {
+                return (existing.InternalId.ToString(CultureInfo.InvariantCulture), 0, 0);
+            }
+
+            // On rotation, rebuild playlist entries cleanly in exact ranked order so LLM/SmartTaste ranking is preserved
+            var allEntryIds = currentItems
+                .Where(x => x != null && x.ListItemEntryId > 0)
                 .Select(x => x.ListItemEntryId)
                 .ToArray();
 
-            var toAdd = wantIds.Where(id => !currentItemIds.Contains(id)).ToArray();
-
-            if (entryIdsToRemove.Length > 0)
+            if (allEntryIds.Length > 0)
             {
-                await _playlistManager.RemoveFromPlaylist(existing, entryIdsToRemove).ConfigureAwait(false);
+                await _playlistManager.RemoveFromPlaylist(existing, allEntryIds).ConfigureAwait(false);
             }
 
-            if (toAdd.Length > 0)
+            if (wantIds.Length > 0)
             {
-                await _playlistManager.AddToPlaylist(existing, toAdd, skipDuplicates: true, owner, cancellationToken)
+                await _playlistManager.AddToPlaylist(existing, wantIds, skipDuplicates: true, owner, cancellationToken)
                     .ConfigureAwait(false);
             }
 
-            return (existing.InternalId.ToString(CultureInfo.InvariantCulture), toAdd.Length, entryIdsToRemove.Length);
+            return (existing.InternalId.ToString(CultureInfo.InvariantCulture), wantIds.Length, allEntryIds.Length);
         }
 
         private BoxSet FindBoxSetByName(string name)
@@ -1913,10 +2222,11 @@ namespace Emby.DailyPicks.Services
                 .FirstOrDefault(b => string.Equals(b.Name, name, StringComparison.OrdinalIgnoreCase));
         }
 
-        private Playlist FindPlaylistByName(string name)
+        private Playlist FindPlaylistByName(string name, User owner)
         {
             var playlists = _libraryManager.GetItemList(new InternalItemsQuery
             {
+                User = owner,
                 IncludeItemTypes = new[] { "Playlist" },
                 Recursive = true,
             }) ?? Array.Empty<BaseItem>();
@@ -1942,11 +2252,7 @@ namespace Emby.DailyPicks.Services
 
         private User ResolveUser(string userId)
         {
-            if (string.IsNullOrWhiteSpace(userId))
-            {
-                return null;
-            }
-
+            if (string.IsNullOrWhiteSpace(userId)) return null;
             try
             {
                 return _userManager.GetUserById(userId);
@@ -1959,14 +2265,15 @@ namespace Emby.DailyPicks.Services
 
         private User ResolveFirstAdminUser()
         {
-            var users = _userManager.GetUserList(new UserQuery());
-            if (users == null)
+            try
+            {
+                var users = _userManager.GetUserList(new UserQuery()) ?? Array.Empty<User>();
+                return users.FirstOrDefault(u => u?.Policy?.IsAdministrator == true) ?? users.FirstOrDefault();
+            }
+            catch
             {
                 return null;
             }
-
-            return users.FirstOrDefault(u => u != null && _userManager.GetUserPolicy(u)?.IsAdministrator == true)
-                   ?? users.FirstOrDefault(u => u != null);
         }
     }
 }

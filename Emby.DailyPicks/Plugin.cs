@@ -23,12 +23,18 @@ namespace Emby.DailyPicks
         public override string Name => "Daily Picks";
 
         public override string Description =>
-            "通用每日精选插件：支持电影、剧集与混合库多规则每日轮换，支持评分/年代/流派/标签筛选、加权分桶、防重冷却与同主演去重，可输出至合集 (BoxSet) 或播放列表 (Playlist)。";
+            "v6.0 通用智能每日精选插件：支持电影、剧集与混合库多规则每日轮换，内置四族软饱和多维引擎、贝叶斯评分置信度、IMDb 公开票数、可选 LLM/向量语义策展与千人千面，支持 BoxSet / Playlist / VirtualOnly 输出。";
 
         public override Guid Id => new Guid("8b4d7e2a-3f1c-4a9e-b62d-9c5f0e81a4b2");
 
         public string HistoryFilePath =>
             Path.Combine(ApplicationPaths.PluginConfigurationsPath, "Emby.DailyPicks.history.json");
+
+        public string ImdbCacheFilePath =>
+            Path.Combine(ApplicationPaths.PluginConfigurationsPath, "Emby.DailyPicks.imdb.tsv");
+
+        public string EmbeddingsFilePath =>
+            Path.Combine(ApplicationPaths.PluginConfigurationsPath, "Emby.DailyPicks.embeddings.tsv");
 
         public string EmbyCachePath =>
             ApplicationPaths?.CachePath ?? string.Empty;

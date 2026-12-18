@@ -3,16 +3,14 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
     var PLUGIN_ID = '8b4d7e2a-3f1c-4a9e-b62d-9c5f0e81a4b2';
 
-    function genId() {
-        return Math.random().toString(16).slice(2, 10);
-    }
-
     function escapeHtml(s) {
-        return String(s || '')
+        if (s == null) return '';
+        return String(s)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     function parseCsv(s) {
@@ -22,15 +20,91 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             .filter(Boolean);
     }
 
+    function parseBoundedNumber(raw, fallback, min, max, isFloat) {
+        var str = raw == null ? '' : String(raw).trim();
+        if (str === '') return fallback;
+        var val = isFloat ? parseFloat(str) : parseInt(str, 10);
+        if (!Number.isFinite(val)) return fallback;
+        if (val < min) return min;
+        if (val > max) return max;
+        return val;
+    }
+
     return function (view) {
         var currentConfig = { Llm: {}, External: {}, Rules: [] };
         var serverStatus = { Libraries: [], Users: [], RuleStatuses: [] };
-        var editingIndex = -1;
+        var editingRuleId = null;
+        var isBusy = false;
 
-        function ensureLlmDefaults(cfg) {
-            if (!cfg.Llm || typeof cfg.Llm !== 'object') {
-                cfg.Llm = {};
+        function genUniqueId() {
+            var existing = {};
+            (currentConfig.Rules || []).forEach(function (r) {
+                if (r && r.Id) existing[r.Id] = true;
+            });
+            for (var attempt = 0; attempt < 20; attempt++) {
+                var id = '';
+                if (window.crypto && window.crypto.getRandomValues) {
+                    var arr = new Uint32Array(1);
+                    window.crypto.getRandomValues(arr);
+                    id = ('00000000' + arr[0].toString(16)).slice(-8);
+                } else {
+                    id = ('00000000' + Math.floor(Math.random() * 0xffffffff).toString(16)).slice(-8);
+                }
+                if (!existing[id]) return id;
             }
+            return String(Date.now()).slice(-8);
+        }
+
+        function createDefaultRule(overrides) {
+            return Object.assign({
+                Id: genUniqueId(),
+                Enabled: true,
+                Name: '今日推荐',
+                OutputType: 'BoxSet',
+                PlaylistUserId: '',
+                MediaTypes: 'Both',
+                LibraryIds: '',
+                LibraryArchetype: 'Auto',
+                MinRating: 7.5,
+                MinYear: 0,
+                MaxYear: 0,
+                IncludeGenres: '',
+                ExcludeGenres: '',
+                IncludeTags: '',
+                ExcludeTags: '',
+                BoostTags: '',
+                ExcludePlayedForUserId: '',
+                Count: 30,
+                CooldownDays: 20,
+                MaxPerLeadPerson: 1,
+                SelectionMode: 'SmartTaste',
+                ProfileUserId: '',
+                CoupleUserIds: '',
+                MovieRatioPercent: 50,
+                DiversityStrength: 0.35,
+                ExplorationPercent: 25,
+                UseLlm: false,
+                CuratorPrompt: '',
+                WriteBoxSetOverview: true,
+                EnablePerUserPicks: false,
+                EnablePerUserLlm: true,
+                EnableRichDimensions: true,
+                AllowNostalgiaRewatch: true,
+                DedupByWork: true
+            }, overrides || {});
+        }
+
+        function setBusy(busy) {
+            isBusy = !!busy;
+            if (isBusy) loading.show();
+            else loading.hide();
+            view.querySelectorAll('button').forEach(function (b) {
+                b.disabled = isBusy;
+            });
+        }
+
+        function ensureDefaults(cfg) {
+            if (!cfg.Llm || typeof cfg.Llm !== 'object') cfg.Llm = {};
             if (cfg.Llm.Enabled == null) cfg.Llm.Enabled = false;
             if (!cfg.Llm.ApiBaseUrl) cfg.Llm.ApiBaseUrl = '';
             if (!cfg.Llm.ApiKey) cfg.Llm.ApiKey = '';
@@ -38,57 +112,70 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (!cfg.Llm.ApiStyle) cfg.Llm.ApiStyle = 'auto';
             if (!cfg.Llm.TimeoutSeconds) cfg.Llm.TimeoutSeconds = 90;
             if (!cfg.Llm.RecallMultiplier) cfg.Llm.RecallMultiplier = 3;
+            if (cfg.Llm.EnableEmbeddings == null) cfg.Llm.EnableEmbeddings = false;
+            if (!cfg.Llm.EmbeddingModel) cfg.Llm.EmbeddingModel = '';
 
-            if (!cfg.External || typeof cfg.External !== 'object') {
-                cfg.External = {};
-            }
+            if (!cfg.External || typeof cfg.External !== 'object') cfg.External = {};
             if (cfg.External.WeatherEnabled == null) cfg.External.WeatherEnabled = false;
             if (!cfg.External.WeatherLocationName) cfg.External.WeatherLocationName = '';
             if (!cfg.External.WeatherLatitude) cfg.External.WeatherLatitude = '';
             if (!cfg.External.WeatherLongitude) cfg.External.WeatherLongitude = '';
             if (!cfg.External.TmdbApiKey) cfg.External.TmdbApiKey = '';
+            if (cfg.External.EnableImdbDataset == null) cfg.External.EnableImdbDataset = true;
+            if (cfg.External.EnableTheatricalLinks == null) cfg.External.EnableTheatricalLinks = true;
+            if (!cfg.External.WatchlistRssUrls) cfg.External.WatchlistRssUrls = '';
         }
 
-        function renderLlmSettings() {
-            ensureLlmDefaults(currentConfig);
+        function renderGlobalSettings() {
+            ensureDefaults(currentConfig);
             var llm = currentConfig.Llm;
             view.querySelector('#llmEnabled').checked = !!llm.Enabled;
+            view.querySelector('#llmEnableEmbeddings').checked = !!llm.EnableEmbeddings;
             view.querySelector('#llmBaseUrl').value = llm.ApiBaseUrl || '';
             view.querySelector('#llmApiKey').value = llm.ApiKey || '';
             view.querySelector('#llmModel').value = llm.Model || 'gpt-4o-mini';
+            view.querySelector('#llmEmbeddingModel').value = llm.EmbeddingModel || '';
             view.querySelector('#llmApiStyle').value = llm.ApiStyle || 'auto';
             view.querySelector('#llmTimeout').value = llm.TimeoutSeconds || 90;
             view.querySelector('#llmRecallMult').value = llm.RecallMultiplier || 3;
             toggleLlmBox();
 
             var ext = currentConfig.External;
+            view.querySelector('#extEnableImdb').checked = ext.EnableImdbDataset !== false;
             view.querySelector('#extWeatherEnabled').checked = !!ext.WeatherEnabled;
+            view.querySelector('#extEnableTheatrical').checked = ext.EnableTheatricalLinks !== false;
             view.querySelector('#extWeatherLoc').value = ext.WeatherLocationName || '';
             view.querySelector('#extWeatherLat').value = ext.WeatherLatitude || '';
             view.querySelector('#extWeatherLon').value = ext.WeatherLongitude || '';
             view.querySelector('#extTmdbKey').value = ext.TmdbApiKey || '';
-        }
-
-        function readExternalSettingsFromDom() {
-            return {
-                WeatherEnabled: !!view.querySelector('#extWeatherEnabled').checked,
-                WeatherLocationName: (view.querySelector('#extWeatherLoc').value || '').trim(),
-                WeatherLatitude: (view.querySelector('#extWeatherLat').value || '').trim(),
-                WeatherLongitude: (view.querySelector('#extWeatherLon').value || '').trim(),
-                TmdbApiKey: (view.querySelector('#extTmdbKey').value || '').trim()
-            };
+            view.querySelector('#extWatchlistRss').value = ext.WatchlistRssUrls || '';
         }
 
         function readLlmSettingsFromDom() {
-            return {
+            return Object.assign({}, currentConfig.Llm || {}, {
                 Enabled: !!view.querySelector('#llmEnabled').checked,
+                EnableEmbeddings: !!view.querySelector('#llmEnableEmbeddings').checked,
                 ApiBaseUrl: (view.querySelector('#llmBaseUrl').value || '').trim(),
                 ApiKey: (view.querySelector('#llmApiKey').value || '').trim(),
                 Model: (view.querySelector('#llmModel').value || 'gpt-4o-mini').trim(),
+                EmbeddingModel: (view.querySelector('#llmEmbeddingModel').value || '').trim(),
                 ApiStyle: view.querySelector('#llmApiStyle').value || 'auto',
-                TimeoutSeconds: Math.max(15, Math.min(180, parseInt(view.querySelector('#llmTimeout').value, 10) || 90)),
-                RecallMultiplier: Math.max(2, Math.min(4, parseInt(view.querySelector('#llmRecallMult').value, 10) || 3))
-            };
+                TimeoutSeconds: parseBoundedNumber(view.querySelector('#llmTimeout').value, 90, 15, 180, false),
+                RecallMultiplier: parseBoundedNumber(view.querySelector('#llmRecallMult').value, 3, 2, 4, false)
+            });
+        }
+
+        function readExternalSettingsFromDom() {
+            return Object.assign({}, currentConfig.External || {}, {
+                EnableImdbDataset: !!view.querySelector('#extEnableImdb').checked,
+                WeatherEnabled: !!view.querySelector('#extWeatherEnabled').checked,
+                EnableTheatricalLinks: !!view.querySelector('#extEnableTheatrical').checked,
+                WeatherLocationName: (view.querySelector('#extWeatherLoc').value || '').trim(),
+                WeatherLatitude: (view.querySelector('#extWeatherLat').value || '').trim(),
+                WeatherLongitude: (view.querySelector('#extWeatherLon').value || '').trim(),
+                TmdbApiKey: (view.querySelector('#extTmdbKey').value || '').trim(),
+                WatchlistRssUrls: (view.querySelector('#extWatchlistRss').value || '').trim()
+            });
         }
 
         function toggleLlmBox() {
@@ -96,12 +183,19 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#llmFieldsBox').style.opacity = enabled ? '1' : '0.55';
         }
 
+        function findRuleIndexById(id) {
+            if (!id) return -1;
+            var list = currentConfig.Rules || [];
+            for (var i = 0; i < list.length; i++) {
+                if (list[i] && list[i].Id === id) return i;
+            }
+            return -1;
+        }
+
         function statusByRuleId(id) {
             var list = serverStatus.RuleStatuses || [];
             for (var i = 0; i < list.length; i++) {
-                if (list[i].RuleId === id) {
-                    return list[i];
-                }
+                if (list[i].RuleId === id) return list[i];
             }
             return null;
         }
@@ -172,6 +266,32 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             }).join('');
         }
 
+        function normUid(id) {
+            return String(id || '').trim().replace(/-/g, '').toLowerCase();
+        }
+
+        function renderCoupleUserCheckboxes(selectedCsv) {
+            var box = view.querySelector('#fCoupleUsersBox');
+            if (!box) return;
+            var selected = {};
+            parseCsv(selectedCsv).forEach(function (id) {
+                var n = normUid(id);
+                if (n) selected[n] = true;
+            });
+            var users = serverStatus.Users || [];
+            if (!users.length) {
+                box.innerHTML = '<span class="dp-muted">未读取到用户列表</span>';
+                return;
+            }
+            box.innerHTML = users.map(function (u) {
+                var checked = selected[normUid(u.Id)] ? ' checked="checked"' : '';
+                return '<label class="checkboxContainer" style="margin:0;">' +
+                    '<input is="emby-checkbox" type="checkbox" class="dp-couple-cb" value="' + escapeHtml(u.Id) + '"' + checked + ' />' +
+                    '<span>' + escapeHtml(u.Name) + '</span>' +
+                    '</label>';
+            }).join('');
+        }
+
         function renderRulesList() {
             var rules = currentConfig.Rules || [];
             var listEl = view.querySelector('#dpRulesList');
@@ -185,7 +305,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             }
             emptyEl.style.display = 'none';
 
-            listEl.innerHTML = rules.map(function (r, idx) {
+            listEl.innerHTML = rules.map(function (r) {
                 var st = statusByRuleId(r.Id);
                 var libIds = parseCsv(r.LibraryIds);
                 var libNames = libIds.length
@@ -194,14 +314,16 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 var mediaLabel = r.MediaTypes === 'Series' ? '剧集' : (r.MediaTypes === 'Both' ? '电影+剧集' : '电影');
                 var outLabel = r.OutputType === 'Playlist' ? '播放列表' : (r.OutputType === 'VirtualOnly' ? '千人千面接口' : '合集');
                 var targetInfo = st && st.LastTargetId ? (' ID:' + st.LastTargetId) : (' Rule:' + r.Id);
-                var perUserBadge = (st && st.PerUserCount > 0)
-                    ? ('<span class="dp-badge">千人千面 ' + st.PerUserCount + '人</span>')
+                var perUserNum = st ? (Number(st.PerUserCount) || 0) : 0;
+                var perUserBadge = perUserNum > 0
+                    ? ('<span class="dp-badge">千人千面 ' + escapeHtml(perUserNum) + '人</span>')
                     : '';
                 var lastInfo = st && st.LastDate
-                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + st.CurrentCount + ' 项 / 冷却记录 ' + st.CooldownTrackedCount + ' 项）')
+                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + (Number(st.CurrentCount) || 0) + ' 项 / 冷却记录 ' + (Number(st.CooldownTrackedCount) || 0) + ' 项）')
                     : '尚未执行过刷新';
                 var filters = [];
                 filters.push('算法:' + (r.SelectionMode || 'SmartTaste') + (r.UseLlm ? '+LLM' : ''));
+                if (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') filters.push('场景:' + r.LibraryArchetype);
                 if (Number(r.MinRating) > 0) filters.push('评分≥' + r.MinRating);
                 if (r.MediaTypes === 'Both' && Number(r.MovieRatioPercent) > 0) filters.push('电影' + r.MovieRatioPercent + '%');
                 if (Number(r.MinYear) > 0 || Number(r.MaxYear) > 0) filters.push('年份 ' + (r.MinYear || '') + '~' + (r.MaxYear || ''));
@@ -210,7 +332,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     ? ('<br/><span style="color:#67d65e;">今日主题「' + escapeHtml(st.LastTheme) + '」</span>' + (st.LastEditorial ? (' — ' + escapeHtml(st.LastEditorial.slice(0, 90)) + (st.LastEditorial.length > 90 ? '…' : '')) : ''))
                     : '';
 
-                return '<div class="dp-rule-row' + (r.Enabled ? '' : ' dp-disabled') + '" data-idx="' + idx + '">' +
+                return '<div class="dp-rule-row' + (r.Enabled ? '' : ' dp-disabled') + '" data-rule-id="' + escapeHtml(r.Id) + '">' +
                     '<div>' +
                         '<div class="dp-rule-title">' +
                             '<span>' + escapeHtml(r.Name) + '</span>' +
@@ -225,35 +347,39 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                         '</div>' +
                     '</div>' +
                     '<div class="dp-actions">' +
-                        '<button is="emby-button" type="button" class="raised dp-btn-edit" data-idx="' + idx + '">编辑</button>' +
-                        '<button is="emby-button" type="button" class="raised dp-btn-rotate" data-idx="' + idx + '">换一批</button>' +
-                        '<button is="emby-button" type="button" class="raised dp-btn-del" data-idx="' + idx + '">删除</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-edit" data-rule-id="' + escapeHtml(r.Id) + '">编辑</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-rotate" data-rule-id="' + escapeHtml(r.Id) + '">换一批</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-del" data-rule-id="' + escapeHtml(r.Id) + '">删除</button>' +
                     '</div>' +
                 '</div>';
             }).join('');
 
             listEl.querySelectorAll('.dp-btn-edit').forEach(function (btn) {
                 btn.addEventListener('click', function () {
-                    openEditor(parseInt(btn.getAttribute('data-idx'), 10));
+                    if (isBusy) return;
+                    var rid = btn.getAttribute('data-rule-id');
+                    openEditor(rid);
                 });
             });
             listEl.querySelectorAll('.dp-btn-rotate').forEach(function (btn) {
                 btn.addEventListener('click', function () {
-                    var idx = parseInt(btn.getAttribute('data-idx'), 10);
-                    var rule = (currentConfig.Rules || [])[idx];
-                    if (rule) {
-                        saveConfig().then(function () {
-                            return triggerRun(rule.Id, true);
-                        });
+                    if (isBusy) return;
+                    var rid = btn.getAttribute('data-rule-id');
+                    if (rid) {
+                        saveWithAutoApply().then(function (ok) {
+                            if (ok) return triggerRun(rid, true);
+                        }).catch(function () {});
                     }
                 });
             });
             listEl.querySelectorAll('.dp-btn-del').forEach(function (btn) {
                 btn.addEventListener('click', function () {
-                    var idx = parseInt(btn.getAttribute('data-idx'), 10);
-                    if (idx >= 0 && idx < currentConfig.Rules.length) {
+                    if (isBusy) return;
+                    var rid = btn.getAttribute('data-rule-id');
+                    var idx = findRuleIndexById(rid);
+                    if (idx >= 0) {
                         currentConfig.Rules.splice(idx, 1);
-                        if (editingIndex === idx) {
+                        if (editingRuleId === rid) {
                             closeEditor();
                         }
                         renderRulesList();
@@ -275,44 +401,24 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             box.style.display = mode === 'SmartTaste' ? '' : 'none';
         }
 
-        function openEditor(index, presetRule) {
-            editingIndex = index;
-            var r = presetRule || (index >= 0 ? currentConfig.Rules[index] : {
-                Id: genId(),
-                Enabled: true,
-                Name: '今日推荐',
-                OutputType: 'BoxSet',
-                PlaylistUserId: '',
-                MediaTypes: 'Both',
-                LibraryIds: '',
-                MinRating: 7.5,
-                MinYear: 0,
-                MaxYear: 0,
-                IncludeGenres: '',
-                ExcludeGenres: '',
-                IncludeTags: '',
-                ExcludeTags: '',
-                BoostTags: '',
-                ExcludePlayedForUserId: '',
-                Count: 30,
-                CooldownDays: 20,
-                MaxPerLeadPerson: 1,
-                SelectionMode: 'SmartTaste',
-                ProfileUserId: '',
-                MovieRatioPercent: 50,
-                DiversityStrength: 0.35,
-                ExplorationPercent: 25,
-                DedupByWork: true
-            });
+        function isEditorOpen() {
+            return view.querySelector('#dpEditorCard').style.display === 'block';
+        }
 
-            view.querySelector('#dpEditorTitle').textContent = index >= 0 ? ('编辑规则：' + r.Name) : '新建精选规则';
+        function openEditor(ruleId, presetRule) {
+            var existingIdx = ruleId ? findRuleIndexById(ruleId) : -1;
+            var r = presetRule || (existingIdx >= 0 ? currentConfig.Rules[existingIdx] : createDefaultRule());
+            editingRuleId = existingIdx >= 0 ? r.Id : null;
+
+            view.querySelector('#dpEditorTitle').textContent = existingIdx >= 0 ? ('编辑规则：' + r.Name) : '新建精选规则';
             view.querySelector('#fName').value = r.Name || '';
             view.querySelector('#fOutputType').value = r.OutputType || 'BoxSet';
             view.querySelector('#fMediaTypes').value = r.MediaTypes || 'Movie';
             view.querySelector('#fSelectionMode').value = r.SelectionMode || 'SmartTaste';
+            view.querySelector('#fLibraryArchetype').value = r.LibraryArchetype || 'Auto';
             view.querySelector('#fCount').value = r.Count != null ? r.Count : 30;
             view.querySelector('#fCooldownDays').value = r.CooldownDays != null ? r.CooldownDays : 30;
-            view.querySelector('#fMinRating').value = r.MinRating != null ? r.MinRating : 0;
+            view.querySelector('#fMinRating').value = r.MinRating != null ? r.MinRating : 7.5;
             view.querySelector('#fMaxPerLead').value = r.MaxPerLeadPerson != null ? r.MaxPerLeadPerson : 1;
             view.querySelector('#fMinYear').value = r.MinYear != null ? r.MinYear : 0;
             view.querySelector('#fMaxYear').value = r.MaxYear != null ? r.MaxYear : 0;
@@ -338,6 +444,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
 
             renderLibraryCheckboxes(r.LibraryIds || '');
+            renderCoupleUserCheckboxes(r.CoupleUserIds || '');
             togglePlaylistUserVisibility();
             toggleSmartOptionsVisibility();
 
@@ -347,7 +454,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         }
 
         function closeEditor() {
-            editingIndex = -1;
+            editingRuleId = null;
             view.querySelector('#dpEditorCard').style.display = 'none';
         }
 
@@ -357,41 +464,54 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 toast('请填写规则 / 目标合集名称');
                 return null;
             }
+            var minYear = parseBoundedNumber(view.querySelector('#fMinYear').value, 0, 0, 2100, false);
+            var maxYear = parseBoundedNumber(view.querySelector('#fMaxYear').value, 0, 0, 2100, false);
+            if (minYear > 0 && maxYear > 0 && minYear > maxYear) {
+                toast('最早年份不能大于最晚年份');
+                return null;
+            }
+
             var selectedLibs = [];
             view.querySelectorAll('.dp-lib-cb').forEach(function (cb) {
-                if (cb.checked) {
-                    selectedLibs.push(cb.value);
-                }
+                if (cb.checked) selectedLibs.push(cb.value);
             });
-            var existingId = (editingIndex >= 0 && currentConfig.Rules[editingIndex])
-                ? currentConfig.Rules[editingIndex].Id
-                : genId();
 
-            return {
-                Id: existingId || genId(),
+            var selectedCouple = [];
+            view.querySelectorAll('.dp-couple-cb').forEach(function (cb) {
+                if (cb.checked) selectedCouple.push(cb.value);
+            });
+
+            var existingIdx = editingRuleId ? findRuleIndexById(editingRuleId) : -1;
+            var baseRule = existingIdx >= 0 ? currentConfig.Rules[existingIdx] : createDefaultRule();
+
+            // Merge onto existing rule object so future/unknown backend properties are never stripped by cached JS
+            return Object.assign({}, baseRule, {
+                Id: (existingIdx >= 0 && baseRule.Id) ? baseRule.Id : genUniqueId(),
                 Enabled: !!view.querySelector('#fEnabled').checked,
                 Name: name,
                 OutputType: view.querySelector('#fOutputType').value || 'BoxSet',
                 PlaylistUserId: view.querySelector('#fPlaylistUser').value || '',
                 MediaTypes: view.querySelector('#fMediaTypes').value || 'Movie',
                 LibraryIds: selectedLibs.join(','),
-                MinRating: parseFloat(view.querySelector('#fMinRating').value) || 0,
-                MinYear: parseInt(view.querySelector('#fMinYear').value, 10) || 0,
-                MaxYear: parseInt(view.querySelector('#fMaxYear').value, 10) || 0,
+                LibraryArchetype: view.querySelector('#fLibraryArchetype').value || 'Auto',
+                MinRating: parseBoundedNumber(view.querySelector('#fMinRating').value, 7.5, 0, 10, true),
+                MinYear: minYear,
+                MaxYear: maxYear,
                 IncludeGenres: (view.querySelector('#fIncludeGenres').value || '').trim(),
                 ExcludeGenres: (view.querySelector('#fExcludeGenres').value || '').trim(),
                 IncludeTags: (view.querySelector('#fIncludeTags').value || '').trim(),
                 ExcludeTags: (view.querySelector('#fExcludeTags').value || '').trim(),
                 BoostTags: (view.querySelector('#fBoostTags').value || '').trim(),
                 ExcludePlayedForUserId: view.querySelector('#fExcludePlayedUser').value || '',
-                Count: Math.max(1, parseInt(view.querySelector('#fCount').value, 10) || 30),
-                CooldownDays: Math.max(0, parseInt(view.querySelector('#fCooldownDays').value, 10) || 0),
-                MaxPerLeadPerson: Math.max(0, parseInt(view.querySelector('#fMaxPerLead').value, 10) || 0),
+                Count: parseBoundedNumber(view.querySelector('#fCount').value, 30, 1, 500, false),
+                CooldownDays: parseBoundedNumber(view.querySelector('#fCooldownDays').value, 30, 0, 365, false),
+                MaxPerLeadPerson: parseBoundedNumber(view.querySelector('#fMaxPerLead').value, 1, 0, 50, false),
                 SelectionMode: view.querySelector('#fSelectionMode').value || 'SmartTaste',
                 ProfileUserId: view.querySelector('#fProfileUser').value || '',
-                MovieRatioPercent: Math.max(0, Math.min(100, parseInt(view.querySelector('#fMovieRatio').value, 10) || 0)),
-                DiversityStrength: Math.max(0, Math.min(0.8, parseFloat(view.querySelector('#fDiversity').value) || 0)),
-                ExplorationPercent: Math.max(0, Math.min(60, parseInt(view.querySelector('#fExplorePct').value, 10) || 0)),
+                CoupleUserIds: selectedCouple.join(','),
+                MovieRatioPercent: parseBoundedNumber(view.querySelector('#fMovieRatio').value, 50, 0, 100, false),
+                DiversityStrength: parseBoundedNumber(view.querySelector('#fDiversity').value, 0.35, 0, 0.8, true),
+                ExplorationPercent: parseBoundedNumber(view.querySelector('#fExplorePct').value, 25, 0, 60, false),
                 UseLlm: !!view.querySelector('#fUseLlm').checked,
                 WriteBoxSetOverview: !!view.querySelector('#fWriteOverview').checked,
                 CuratorPrompt: (view.querySelector('#fCuratorPrompt').value || '').trim(),
@@ -400,29 +520,54 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 EnableRichDimensions: !!view.querySelector('#fEnableRichDims').checked,
                 AllowNostalgiaRewatch: !!view.querySelector('#fAllowRewatch').checked,
                 DedupByWork: !!view.querySelector('#fDedupByWork').checked
-            };
+            });
+        }
+
+        function saveWithAutoApply() {
+            var hadOpenEditor = isEditorOpen();
+            var snapshot = currentConfig.Rules.slice();
+            if (hadOpenEditor) {
+                var rule = readRuleFromEditor();
+                if (!rule) return Promise.resolve(false);
+                var idx = editingRuleId ? findRuleIndexById(editingRuleId) : -1;
+                if (idx >= 0) currentConfig.Rules[idx] = rule;
+                else currentConfig.Rules.push(rule);
+            }
+
+            return saveConfig().then(function (ok) {
+                if (hadOpenEditor) {
+                    closeEditor();
+                    renderRulesList();
+                }
+                return ok;
+            }).catch(function (err) {
+                if (hadOpenEditor) {
+                    currentConfig.Rules = snapshot;
+                    renderRulesList();
+                }
+                throw err;
+            });
         }
 
         function loadAll() {
-            loading.show();
+            closeEditor();
+            setBusy(true);
             return Promise.all([
                 ApiClient.getPluginConfiguration(PLUGIN_ID),
                 ApiClient.getJSON(ApiClient.getUrl('DailyPicks/Status')).catch(function () {
                     return { Libraries: [], Users: [], RuleStatuses: [] };
                 })
             ]).then(function (arr) {
-                currentConfig = arr[0] || { Llm: {}, Rules: [] };
-                if (!Array.isArray(currentConfig.Rules)) {
-                    currentConfig.Rules = [];
-                }
-                ensureLlmDefaults(currentConfig);
+                currentConfig = arr[0] || { Llm: {}, External: {}, Rules: [] };
+                if (!Array.isArray(currentConfig.Rules)) currentConfig.Rules = [];
+                ensureDefaults(currentConfig);
                 serverStatus = arr[1] || { Libraries: [], Users: [], RuleStatuses: [] };
                 populateUserSelects();
-                renderLlmSettings();
+                renderGlobalSettings();
                 renderRulesList();
-                loading.hide();
+                setBusy(false);
             }).catch(function (err) {
-                loading.hide();
+                setBusy(false);
                 toast('加载配置失败: ' + (err && err.message ? err.message : err));
             });
         }
@@ -430,21 +575,22 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         function saveConfig() {
             currentConfig.Llm = readLlmSettingsFromDom();
             currentConfig.External = readExternalSettingsFromDom();
-            loading.show();
+            setBusy(true);
             return ApiClient.updatePluginConfiguration(PLUGIN_ID, currentConfig).then(function (res) {
-                loading.hide();
+                setBusy(false);
                 Dashboard.processPluginConfigurationUpdateResult(res);
-                return res;
+                return true;
             }).catch(function (err) {
-                loading.hide();
+                setBusy(false);
                 toast('保存失败: ' + (err && err.message ? err.message : err));
                 throw err;
             });
         }
 
         function testExternalSignals() {
+            if (isBusy) return;
             var ext = readExternalSettingsFromDom();
-            loading.show();
+            setBusy(true);
             ApiClient.ajax({
                 type: 'POST',
                 url: ApiClient.getUrl('DailyPicks/TestExternal'),
@@ -452,7 +598,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 contentType: 'application/json',
                 dataType: 'json'
             }).then(function (resp) {
-                loading.hide();
+                setBusy(false);
                 var lines = [];
                 if (resp && resp.WeatherConfigured) {
                     lines.push(resp.WeatherSuccess
@@ -463,26 +609,32 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 }
                 if (resp && resp.TmdbConfigured) {
                     lines.push(resp.TmdbSuccess
-                        ? ('TMDB 热播正常：获取到 ' + resp.TmdbTrendingCount + ' 部本周热播影视')
-                        : ('TMDB 热播失败：' + (resp.TmdbError || '未知错误')));
+                        ? ('TMDB 信号正常：热播 ' + (resp.TmdbTrendingCount || 0) + ' 部，院线联动 ' + (resp.TmdbTheatricalCount || 0) + ' 部')
+                        : ('TMDB 信号失败：' + (resp.TmdbError || '未知错误')));
                 } else {
-                    lines.push('TMDB 热播：未填写 API Key（已关闭）');
+                    lines.push('TMDB 信号：未填写 API Key（已关闭）');
+                }
+                if (resp && resp.WatchlistConfigured) {
+                    lines.push(resp.WatchlistSuccess
+                        ? ('想看 RSS 正常：解析到 ' + (resp.WatchlistItemCount || 0) + ' 条')
+                        : ('想看 RSS 失败：' + (resp.WatchlistError || '未知错误')));
                 }
                 showBanner(lines.join('\n'));
-                toast('环境信号检测完成');
+                toast('外部信号检测完成');
             }).catch(function (err) {
-                loading.hide();
+                setBusy(false);
                 toast('检测请求失败: ' + (err && err.message ? err.message : err));
             });
         }
 
         function testLlmConnection() {
+            if (isBusy) return;
             var llm = readLlmSettingsFromDom();
-            if (!llm.ApiBaseUrl || !llm.ApiKey) {
-                toast('请先填写 API Base URL 和 API Key');
+            if (!llm.ApiBaseUrl) {
+                toast('请先填写 API Base URL');
                 return;
             }
-            loading.show();
+            setBusy(true);
             ApiClient.ajax({
                 type: 'POST',
                 url: ApiClient.getUrl('DailyPicks/TestLlm'),
@@ -491,12 +643,12 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     ApiKey: llm.ApiKey,
                     Model: llm.Model,
                     ApiStyle: llm.ApiStyle,
-                    TimeoutSeconds: Math.min(llm.TimeoutSeconds || 30, 30)
+                    TimeoutSeconds: Math.min(llm.TimeoutSeconds || 25, 30)
                 }),
                 contentType: 'application/json',
                 dataType: 'json'
             }).then(function (resp) {
-                loading.hide();
+                setBusy(false);
                 if (resp && resp.Success) {
                     showBanner('LLM 连通性测试成功！\n接口: ' + resp.EndpointUsed + '\n回复: ' + resp.Reply);
                     toast('LLM 连接成功');
@@ -505,13 +657,13 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     toast('LLM 连接失败');
                 }
             }).catch(function (err) {
-                loading.hide();
+                setBusy(false);
                 toast('测试请求失败: ' + (err && err.message ? err.message : err));
             });
         }
 
         function triggerRun(ruleId, forceRotate) {
-            loading.show();
+            setBusy(true);
             return ApiClient.ajax({
                 type: 'POST',
                 url: ApiClient.getUrl('DailyPicks/Run'),
@@ -522,7 +674,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 contentType: 'application/json',
                 dataType: 'json'
             }).then(function (resp) {
-                loading.hide();
+                setBusy(false);
                 var results = (resp && resp.Results) || [];
                 if (!results.length) {
                     showBanner('没有可执行的已启用规则。');
@@ -536,7 +688,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 toast('每日精选同步完成');
                 return loadAll();
             }).catch(function (err) {
-                loading.hide();
+                setBusy(false);
                 toast('执行失败: ' + (err && err.message ? err.message : err));
             });
         }
@@ -548,124 +700,55 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         view.querySelector('#btnTestExternal').addEventListener('click', testExternalSignals);
 
         view.querySelector('#btnAddMixedPreset').addEventListener('click', function () {
-            openEditor(-1, {
-                Id: genId(),
-                Enabled: true,
-                Name: '今日推荐',
-                OutputType: 'BoxSet',
-                PlaylistUserId: '',
-                MediaTypes: 'Both',
-                LibraryIds: '',
-                MinRating: 7.5,
-                MinYear: 0,
-                MaxYear: 0,
-                IncludeGenres: '',
-                ExcludeGenres: '',
-                IncludeTags: '',
-                ExcludeTags: '',
-                BoostTags: '',
-                ExcludePlayedForUserId: '',
-                Count: 30,
-                CooldownDays: 20,
-                MaxPerLeadPerson: 1,
-                SelectionMode: 'SmartTaste',
-                ProfileUserId: '',
-                MovieRatioPercent: 50,
-                DiversityStrength: 0.35,
-                ExplorationPercent: 25,
-                DedupByWork: true
-            });
+            if (!isBusy) openEditor(null, createDefaultRule({ Name: '今日推荐', MediaTypes: 'Both', CooldownDays: 20 }));
         });
-
         view.querySelector('#btnAddMoviePreset').addEventListener('click', function () {
-            openEditor(-1, {
-                Id: genId(),
-                Enabled: true,
-                Name: '每日电影精选',
-                OutputType: 'BoxSet',
-                PlaylistUserId: '',
-                MediaTypes: 'Movie',
-                LibraryIds: '',
-                MinRating: 7.5,
-                MinYear: 0,
-                MaxYear: 0,
-                IncludeGenres: '',
-                ExcludeGenres: '',
-                IncludeTags: '',
-                ExcludeTags: '',
-                BoostTags: '',
-                ExcludePlayedForUserId: '',
-                Count: 30,
-                CooldownDays: 30,
-                MaxPerLeadPerson: 1,
-                SelectionMode: 'SmartTaste',
-                ProfileUserId: '',
-                MovieRatioPercent: 50,
-                DiversityStrength: 0.35,
-                ExplorationPercent: 25,
-                DedupByWork: true
-            });
+            if (!isBusy) openEditor(null, createDefaultRule({ Name: '每日电影精选', MediaTypes: 'Movie', CooldownDays: 30 }));
         });
-
         view.querySelector('#btnAddSeriesPreset').addEventListener('click', function () {
-            openEditor(-1, {
-                Id: genId(),
-                Enabled: true,
-                Name: '每日剧集精选',
-                OutputType: 'BoxSet',
-                PlaylistUserId: '',
-                MediaTypes: 'Series',
-                LibraryIds: '',
-                MinRating: 7.5,
-                MinYear: 0,
-                MaxYear: 0,
-                IncludeGenres: '',
-                ExcludeGenres: '',
-                IncludeTags: '',
-                ExcludeTags: '',
-                BoostTags: '',
-                ExcludePlayedForUserId: '',
-                Count: 20,
-                CooldownDays: 30,
-                MaxPerLeadPerson: 2,
-                SelectionMode: 'SmartTaste',
-                ProfileUserId: '',
-                MovieRatioPercent: 50,
-                DiversityStrength: 0.35,
-                ExplorationPercent: 25,
-                DedupByWork: true
-            });
+            if (!isBusy) openEditor(null, createDefaultRule({ Name: '每日剧集精选', MediaTypes: 'Series', Count: 20, CooldownDays: 30, MaxPerLeadPerson: 2 }));
         });
-
         view.querySelector('#btnAddCustomRule').addEventListener('click', function () {
-            openEditor(-1);
+            if (!isBusy) openEditor(null);
         });
 
         view.querySelector('#btnApplyRule').addEventListener('click', function () {
+            if (isBusy) return;
             var rule = readRuleFromEditor();
             if (!rule) return;
-            if (editingIndex >= 0) {
-                currentConfig.Rules[editingIndex] = rule;
-            } else {
-                currentConfig.Rules.push(rule);
-            }
-            closeEditor();
-            renderRulesList();
-            saveConfig();
+            var snapshot = currentConfig.Rules.slice();
+            var idx = editingRuleId ? findRuleIndexById(editingRuleId) : -1;
+            if (idx >= 0) currentConfig.Rules[idx] = rule;
+            else currentConfig.Rules.push(rule);
+
+            saveConfig().then(function () {
+                closeEditor();
+                renderRulesList();
+            }).catch(function () {
+                currentConfig.Rules = snapshot;
+                renderRulesList();
+            });
         });
 
         view.querySelector('#btnCancelEdit').addEventListener('click', closeEditor);
 
         view.querySelector('#btnSaveAll').addEventListener('click', function () {
-            saveConfig();
+            if (isBusy) return;
+            saveWithAutoApply().catch(function () {});
         });
 
         view.querySelector('#btnRunAll').addEventListener('click', function () {
-            saveConfig().then(function () { return triggerRun('', false); });
+            if (isBusy) return;
+            saveWithAutoApply().then(function (ok) {
+                if (ok) return triggerRun('', false);
+            }).catch(function () {});
         });
 
         view.querySelector('#btnForceAll').addEventListener('click', function () {
-            saveConfig().then(function () { return triggerRun('', true); });
+            if (isBusy) return;
+            saveWithAutoApply().then(function (ok) {
+                if (ok) return triggerRun('', true);
+            }).catch(function () {});
         });
 
         view.addEventListener('viewshow', function () {

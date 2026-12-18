@@ -653,5 +653,465 @@ namespace Emby.DailyPicks.Tests
             Assert.DoesNotContain("\"rating\":10.0", llmPrompt);
             Assert.Contains("小样本虚高分已贝叶斯校准", llmPrompt);
         }
+
+        [Fact]
+        public void MiniJson_And_LlmCurator_Handle_DeepNesting_TrailingCommas_EmojiSurrogates_And_Hallucinations()
+        {
+            // 1. Deep nesting (> 64) must return null safely without StackOverflowException
+            var deepJson = new string('[', 5000) + new string(']', 5000);
+            Assert.Null(LlmCurator.MiniJson.Parse(deepJson));
+
+            // 2. Trailing commas in LLM objects & arrays must NOT drop subsequent picks!
+            var recalled = new List<CandidateItem>
+            {
+                new CandidateItem { InternalId = 101, Name = "Movie A", MediaType = "Movie", CommunityRating = 8.5, LeadPerson = "A" },
+                new CandidateItem { InternalId = 102, Name = "Movie B", MediaType = "Movie", CommunityRating = 8.4, LeadPerson = "B" },
+                new CandidateItem { InternalId = 103, Name = "Movie C", MediaType = "Movie", CommunityRating = 8.3, LeadPerson = "C" },
+            };
+            var trailingCommaJson = @"{
+              ""theme"": ""尾逗号测试"",
+              ""editorial"": ""测试尾逗号容错"",
+              ""picks"": [
+                {""id"": 101, ""reason"": ""理由1"",},
+                {""id"": 102, ""reason"": ""理由2"",},
+                {""id"": 103, ""reason"": ""理由3"",},
+              ],
+            }";
+            var rule = new PickRule { Name = "T", MediaTypes = "Movie", Count = 3, MaxPerLeadPerson = 1, UseLlm = true };
+            var outcome = LlmCurator.ParseAndValidate(trailingCommaJson, rule, recalled, 3);
+            Assert.NotNull(outcome);
+            Assert.Equal(3, outcome.Selected.Count);
+            Assert.Contains(outcome.Selected, x => x.InternalId == 102);
+            Assert.Contains(outcome.Selected, x => x.InternalId == 103);
+
+            // 3. Reject mostly-hallucinated responses (< 50% valid)
+            var mostlyHallucinated = @"{""theme"":""假"",""editorial"":""假"",""picks"":[{""id"":101},{""id"":991},{""id"":992},{""id"":993}]}";
+            Assert.Null(LlmCurator.ParseAndValidate(mostlyHallucinated, rule, recalled, 3));
+
+            // 4. Surrogate-pair-safe TrimSnippet never splits an emoji into a lone high surrogate
+            var withEmoji = "abc🎬def";
+            var trimmed = LlmCurator.TrimSnippet(withEmoji, 4); // index 3 is high surrogate of 🎬
+            Assert.False(trimmed.Any(char.IsSurrogate), "TrimSnippet must not leave lone surrogates");
+        }
+
+        [Fact]
+        public void CollaborativeFiltering_MultiSeedUser_IsNotCrushed_BySelfCoOccurrence()
+        {
+            var today = new DateTime(2026, 12, 19);
+            var items = new List<CandidateItem>();
+            // u1 watched 6 Sci-Fi movies (IDs 1..6)
+            for (var i = 1; i <= 6; i++)
+            {
+                items.Add(new CandidateItem { InternalId = i, Name = $"Seed {i}", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "科幻" }, LeadPerson = $"S{i}", DedupKey = $"s{i}" });
+            }
+
+            // Candidate 7: zero genre/cast overlap with u1, but co-favorited by 2 peers who also loved Seeds 1 & 2!
+            items.Add(new CandidateItem { InternalId = 7, Name = "Peer CF Gem", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "纪录片" }, LeadPerson = "Doc", DedupKey = "s7" });
+            // Fillers (8..10) with identical rating
+            for (var i = 8; i <= 10; i++)
+            {
+                items.Add(new CandidateItem { InternalId = i, Name = $"Filler {i}", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { $"G{i}" }, LeadPerson = $"F{i}", DedupKey = $"s{i}" });
+            }
+
+            var interactions = new List<UserInteraction>();
+            for (var i = 1; i <= 6; i++)
+            {
+                interactions.Add(new UserInteraction { UserId = "u1", ItemInternalId = i, IsFavorite = true, Played = true, PlayCount = 2, LastPlayedDateUtc = today.AddDays(-5) });
+            }
+
+            foreach (var peer in new[] { "u2", "u3" })
+            {
+                interactions.Add(new UserInteraction { UserId = peer, ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 1 });
+                interactions.Add(new UserInteraction { UserId = peer, ItemInternalId = 2, IsFavorite = true, Played = true, PlayCount = 1 });
+                interactions.Add(new UserInteraction { UserId = peer, ItemInternalId = 7, IsFavorite = true, Played = true, PlayCount = 1 });
+            }
+
+            var rule = new PickRule
+            {
+                Id = "cf_multi",
+                Name = "CF Multi",
+                MediaTypes = "Movie",
+                MinRating = 8.0,
+                Count = 1,
+                CooldownDays = 0,
+                SelectionMode = "SmartTaste",
+                ProfileUserId = "u1",
+                ExplorationPercent = 0,
+                DiversityStrength = 0.2,
+            };
+
+            var pool = items.Where(x => x.InternalId >= 7).ToList();
+            var res = SelectionEngine.SelectDailyItems(rule, pool, null, today, false, customSeed: 11, profileContextItems: items, interactions: interactions);
+            Assert.Single(res.Selected);
+            Assert.Equal(7, res.Selected[0].InternalId);
+        }
+
+        [Fact]
+        public void FranchiseOrder_MultiVersionDuplicate_And_ZeroCrossUserMutationLeak()
+        {
+            var today = new DateTime(2026, 12, 19);
+            var items = new List<CandidateItem>
+            {
+                // Duplicate versions of Part 1 (both FranchiseOrder = 1)
+                new CandidateItem { InternalId = 10, Name = "Dune 1 (1080p)", MediaType = "Movie", CommunityRating = 8.5, Genres = new List<string> { "科幻" }, LeadPerson = "L1", FranchiseKey = "bs:1", FranchiseName = "沙丘", FranchiseOrder = 1, DedupKey = "d1" },
+                new CandidateItem { InternalId = 11, Name = "Dune 1 (4K)", MediaType = "Movie", CommunityRating = 8.5, Genres = new List<string> { "科幻" }, LeadPerson = "L1", FranchiseKey = "bs:1", FranchiseName = "沙丘", FranchiseOrder = 1, DedupKey = "d1" },
+                new CandidateItem { InternalId = 12, Name = "Dune 2", MediaType = "Movie", CommunityRating = 8.6, Genres = new List<string> { "科幻" }, LeadPerson = "L2", FranchiseKey = "bs:1", FranchiseName = "沙丘", FranchiseOrder = 2, DedupKey = "d2" },
+                new CandidateItem { InternalId = 13, Name = "Plain", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "剧情" }, LeadPerson = "L3", DedupKey = "d3" },
+            };
+
+            var interactions = new List<UserInteraction>
+            {
+                // u1 watched Dune 1 1080p (id=10) -> Dune 2 (id=12) MUST be IsFranchiseNext, NOT spoiler!
+                new UserInteraction { UserId = "u1", ItemInternalId = 10, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-2) },
+            };
+
+            var ruleU1 = new PickRule { Id = "fr1", Name = "U1", MediaTypes = "Movie", MinRating = 8.0, Count = 2, CooldownDays = 0, SelectionMode = "SmartTaste", ProfileUserId = "u1", ExplorationPercent = 0 };
+            var unwatchedU1 = items.Where(x => x.InternalId >= 11).ToList();
+            var resU1 = SelectionEngine.SelectDailyItems(ruleU1, unwatchedU1, null, today, false, customSeed: 5, profileContextItems: items, interactions: interactions);
+
+            var dune2 = resU1.Selected.FirstOrDefault(x => x.InternalId == 12);
+            Assert.NotNull(dune2);
+            Assert.True(dune2.IsFranchiseNext);
+            Assert.False(dune2.IsFranchiseSpoiler);
+
+            // Original caller item (items[2]) MUST NOT have been mutated in-place!
+            Assert.False(items[2].IsFranchiseNext);
+            Assert.False(items[2].IsFranchiseSpoiler);
+        }
+
+        [Fact]
+        public void SelectionEngine_Preserves_UserPicks_CooldownBoundary_And_FreshPool()
+        {
+            var catalog = BuildSampleCatalog().Where(x => x.MediaType == "Movie").Take(12).ToList();
+            var prevHist = new RuleHistory
+            {
+                LastDate = "2026-12-18",
+                RecentKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [catalog[0].DedupKey] = "2026-12-17", // 2 days old -> expired when CooldownDays = 2 on 2026-12-19!
+                    [catalog[1].DedupKey] = "2026-12-18", // 1 day old -> still in cooldown
+                },
+                UserPicks = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["u1"] = new UserPickSlate { LastDate = "2026-12-18", ItemIds = new List<long> { 1, 2 } },
+                },
+            };
+
+            var rule = new PickRule
+            {
+                Id = "cd1",
+                Name = "Cooldown Check",
+                MediaTypes = "Movie",
+                MinRating = 0,
+                Count = 5,
+                CooldownDays = 2,
+                MaxPerLeadPerson = 0,
+                SelectionMode = "Random",
+            };
+
+            var res = SelectionEngine.SelectDailyItems(rule, catalog, prevHist, new DateTime(2026, 12, 19), false, customSeed: 12);
+            Assert.True(res.Rotated);
+            // UserPicks MUST be preserved on UpdatedHistory!
+            Assert.True(res.UpdatedHistory.UserPicks.ContainsKey("u1"));
+            // catalog[0] (2 days old, CooldownDays=2) is expired -> freshPoolCount == 11 (only catalog[1] blocked!)
+            Assert.Equal(11, res.FreshPoolCount);
+            Assert.DoesNotContain(res.Selected, x => x.InternalId == catalog[1].InternalId);
+        }
+
+        [Fact]
+        public void Bayesian_CriticRatingLowPercent_CalendarBoundaries_And_SecurityChecks()
+        {
+            // 1. Rotten Tomatoes 9% (CriticRating=9) MUST be treated as 0.9, NOT 9.0!
+            var panned = new CandidateItem { InternalId = 1, CommunityRating = 5.0, CriticRating = 9, VoteCount = 200 };
+            var effPanned = SmartRecommender.ComputeBayesianRating(panned, 7.5);
+            Assert.True(effPanned < 5.5, $"9% RT movie must not get boosted to 9.0! got {effPanned:F2}");
+
+            // 2. VoteCount == 0 is treated as unknown, not literal 0 votes
+            var zeroVc = new CandidateItem { InternalId = 2, CommunityRating = 8.8, CriticRating = 90, VoteCount = 0 };
+            var effZero = SmartRecommender.ComputeBayesianRating(zeroVc, 7.5);
+            Assert.True(effZero > 8.5, $"VoteCount=0 with CriticRating=90 should stay high, got {effZero:F2}");
+
+            // 3. Calendar year-boundary & leap-year fixes + Region word boundary
+            var dec28Anniv = CalendarContext.ComputeAnniversaryNote(new DateTime(2006, 1, 1), 2006, new DateTime(2026, 12, 28));
+            Assert.DoesNotContain("20周年", dec28Anniv); // 2027-01-01 is 21st anniversary (not milestone)
+            Assert.False(CalendarContext.IsBirthdayNear(new DateTime(1990, 1, 4), new DateTime(2024, 12, 31), windowDays: 3)); // 4 days away in leap year 2024!
+            Assert.Equal("", CalendarContext.NormalizeRegion(new[] { "Jerusalem" })); // must NOT match "usa"!
+            Assert.Equal("", CalendarContext.NormalizeRegion(new[] { "Fukuoka" }));   // must NOT match "uk"!
+            Assert.Equal("北美", CalendarContext.NormalizeRegion(new[] { "USA" }));
+            Assert.Equal("欧洲", CalendarContext.NormalizeRegion(new[] { "UK" }));
+            Assert.NotEmpty(CalendarContext.LookupPrestigeAward("Movie:238")); // The Godfather
+
+            // 4. LlmClient SSRF validation & secret scrubbing
+            Assert.False(Emby.DailyPicks.Services.LlmClient.TryValidateBaseUrl("http://127.0.0.1:8096/emby/System/Restart?x=/chat/completions", out _, out _));
+            Assert.False(Emby.DailyPicks.Services.LlmClient.TryValidateBaseUrl("http://169.254.169.254/latest/meta-data", out _, out _));
+            Assert.True(Emby.DailyPicks.Services.LlmClient.TryValidateBaseUrl("http://127.0.0.1:11434", out _, out _));
+            var scrubbed = Emby.DailyPicks.Services.LlmClient.SanitizeError("Failed https://api.themoviedb.org/3/x?api_key=SECRET123456", "SECRET123456");
+            Assert.DoesNotContain("SECRET123456", scrubbed);
+        }
+
+        [Fact]
+        public void V6_ImdbStream_TheatricalPrequel_WatchlistRss_CoupleOverlap_And_PaletteCleanser()
+        {
+            // 1. IMDb TSV streaming filter retains ONLY local library IDs
+            var tsv = "tconst\taverageRating\tnumVotes\ntt0111161\t9.3\t2900000\ntt9999999\t4.0\t12\ntt0068646\t9.2\t2000000\n";
+            var needed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "tt0111161", "tt0068646" };
+            var imdbMap = Emby.DailyPicks.Services.ImdbDatasetStore.ParseFilteredTsvStream(new System.IO.StringReader(tsv), needed);
+            Assert.Equal(2, imdbMap.Count);
+            Assert.Equal(2900000, imdbMap["tt0111161"].Votes);
+            Assert.False(imdbMap.ContainsKey("tt9999999"));
+
+            // 2. Local TMDB JSON extracts vote_count + belongs_to_collection + keywords without DOM bloat
+            var tmdbJson = "{\"id\":27205,\"vote_count\":35000,\"belongs_to_collection\":{\"id\":99,\"name\":\"Dune Collection\"},\"keywords\":{\"keywords\":[{\"id\":1,\"name\":\"time loop\"},{\"id\":2,\"name\":\"heist\"}]}}";
+            var meta = Emby.DailyPicks.Services.VoteCountResolver.ParseTmdbCacheJson(tmdbJson);
+            Assert.NotNull(meta);
+            Assert.Equal(35000, meta.VoteCount);
+            Assert.Equal("99", meta.CollectionId);
+            Assert.Contains("time loop", meta.Keywords);
+
+            // 3. Theatrical now_playing prequel stem + Letterboxd RSS Watchlist
+            var theatrical = new TheatricalContextInfo();
+            Emby.DailyPicks.Services.ExternalSignalsClient.ParseTmdbTheatricalResults(
+                "{\"results\":[{\"id\":99999,\"title\":\"疯狂动物城2\",\"original_title\":\"Zootopia 2\"}]}", theatrical);
+            Assert.True(theatrical.NormalizedTitles.ContainsKey("疯狂动物城"));
+
+            var wl = new WatchlistContextInfo();
+            Emby.DailyPicks.Services.ExternalSignalsClient.ParseWatchlistRssXml(
+                "<rss xmlns:tmdb=\"https://themoviedb.org\"><channel><item><title>想看 盗梦空间 (2010)</title><tmdb:movieId>27205</tmdb:movieId></item></channel></rss>", wl);
+            Assert.Contains("Movie:27205", wl.TmdbKeys);
+            Assert.Contains("盗梦空间", wl.NormalizedTitles);
+
+            // 4. Couple Golden Overlap + Binge-Fatigue Palette Cleanser
+            var today = new DateTime(2026, 12, 19);
+            var catalog = new List<CandidateItem>
+            {
+                // u1 watched dark crime 1 & 2 recently (triggers Binge Fatigue!)
+                new CandidateItem { InternalId = 1, Name = "Dark 1", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "犯罪", "悬疑" }, LeadPerson = "D1", DedupKey = "c1" },
+                new CandidateItem { InternalId = 2, Name = "Dark 2", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "惊悚", "犯罪" }, LeadPerson = "D2", DedupKey = "c2" },
+                // u2 loves Sci-Fi & Comedy
+                new CandidateItem { InternalId = 3, Name = "U2 Fav", MediaType = "Movie", CommunityRating = 8.5, Genres = new List<string> { "科幻", "喜剧" }, LeadPerson = "D3", DedupKey = "c3" },
+                // Overlap gem: Sci-Fi + Suspense (appeals to BOTH u1 & u2, neither watched!)
+                new CandidateItem { InternalId = 4, Name = "Couple Overlap Gem", MediaType = "Movie", CommunityRating = 8.6, Genres = new List<string> { "科幻", "悬疑" }, LeadPerson = "D4", DedupKey = "c4" },
+                // Upbeat light comedy (Palette Cleanser!)
+                new CandidateItem { InternalId = 5, Name = "Light Comedy", MediaType = "Movie", CommunityRating = 8.3, RuntimeMinutes = 92, Genres = new List<string> { "喜剧", "音乐" }, LeadPerson = "D5", DedupKey = "c5" },
+            };
+            for (var i = 6; i <= 14; i++)
+            {
+                catalog.Add(new CandidateItem { InternalId = i, Name = $"Filler {i}", MediaType = "Movie", CommunityRating = 8.0, RuntimeMinutes = 130, Genres = new List<string> { "历史" }, LeadPerson = $"F{i}", DedupKey = $"c{i}" });
+            }
+
+            var interactions = new List<UserInteraction>
+            {
+                new UserInteraction { UserId = "u1", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-2) },
+                new UserInteraction { UserId = "u1", ItemInternalId = 2, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-1) },
+                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-3) },
+            };
+
+            var rule = new PickRule
+            {
+                Id = "couple_v6",
+                Name = "Couple Night",
+                MediaTypes = "Movie",
+                MinRating = 7.5,
+                Count = 8,
+                CooldownDays = 0,
+                SelectionMode = "SmartTaste",
+                CoupleUserIds = "u1,u2",
+                EnableRichDimensions = true,
+                ExplorationPercent = 20,
+            };
+
+            var res = SelectionEngine.SelectDailyItems(rule, catalog, null, today, false, customSeed: 21, profileContextItems: catalog, interactions: interactions, nowUtcOverride: today);
+            Assert.Equal(8, res.Selected.Count);
+            // Neither u1's nor u2's already-watched movies appear in couple picks!
+            Assert.DoesNotContain(res.Selected, x => x.InternalId == 1 || x.InternalId == 2 || x.InternalId == 3);
+            Assert.Contains(res.Selected, x => x.InternalId == 4); // Couple Overlap Gem wins!
+            Assert.Contains(res.Selected, x => x.InternalId == 5); // Palette Cleanser included!
+        }
+
+        [Fact]
+        public void Weekday_MixedRatio_PreservesExact5050_WithSpecialSlots()
+        {
+            var wednesday = new DateTime(2026, 12, 16); // Weekday -> triggers <=95m runtime budget slot
+            var items = new List<CandidateItem>();
+            for (var i = 1; i <= 12; i++)
+            {
+                items.Add(new CandidateItem
+                {
+                    InternalId = i,
+                    Name = $"Movie {i}",
+                    MediaType = "Movie",
+                    CommunityRating = i == 1 ? 8.8 : 8.2,
+                    CriticRating = i == 1 ? 55 : 85, // Movie 1 triggers divergence slot too
+                    VoteCount = 5000,
+                    RuntimeMinutes = i <= 4 ? 88 : 130, // Movies 1..4 trigger <=95m light-watch slot
+                    Genres = new List<string> { i % 2 == 0 ? "喜剧" : "科幻" },
+                    LeadPerson = $"MLead{i}",
+                    DedupKey = $"wm{i}",
+                });
+            }
+
+            for (var i = 101; i <= 112; i++)
+            {
+                items.Add(new CandidateItem
+                {
+                    InternalId = i,
+                    Name = $"Series {i}",
+                    MediaType = "Series",
+                    CommunityRating = 8.4,
+                    VoteCount = 4000,
+                    Genres = new List<string> { "剧情" },
+                    LeadPerson = $"SLead{i}",
+                    DedupKey = $"ws{i}",
+                });
+            }
+
+            var rule = new PickRule
+            {
+                Id = "weekday_mix",
+                Name = "Weekday 50/50",
+                MediaTypes = "Both",
+                MovieRatioPercent = 50,
+                MinRating = 7.5,
+                Count = 12,
+                CooldownDays = 0,
+                SelectionMode = "SmartTaste",
+                EnableRichDimensions = true,
+                ExplorationPercent = 25,
+            };
+
+            var res = SelectionEngine.SelectDailyItems(rule, items, null, wednesday, false, customSeed: 77, nowUtcOverride: wednesday);
+            Assert.Equal(12, res.Selected.Count);
+            Assert.Equal(6, res.Selected.Count(x => x.MediaType == "Movie"));
+            Assert.Equal(6, res.Selected.Count(x => x.MediaType == "Series"));
+        }
+
+        [Fact]
+        public void CoupleMode_NarrowUnwatchedPool_NeverReinjectsWatchedItemsInTopUp()
+        {
+            var today = new DateTime(2026, 12, 19);
+            var catalog = new List<CandidateItem>();
+            for (var i = 1; i <= 10; i++)
+            {
+                catalog.Add(new CandidateItem
+                {
+                    InternalId = i,
+                    Name = $"Film {i}",
+                    MediaType = "Movie",
+                    CommunityRating = 8.5,
+                    Genres = new List<string> { "科幻" },
+                    LeadPerson = $"P{i}",
+                    DedupKey = $"cp{i}",
+                });
+            }
+
+            // 4 items already watched by u1 or u2 -> only 6 unwatched remain while rule.Count == 8!
+            var interactions = new List<UserInteraction>
+            {
+                new UserInteraction { UserId = "u1", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-5) },
+                new UserInteraction { UserId = "u1", ItemInternalId = 2, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-4) },
+                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-3) },
+                new UserInteraction { UserId = "u2", ItemInternalId = 4, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-2) },
+            };
+
+            var rule = new PickRule
+            {
+                Id = "couple_narrow",
+                Name = "Couple Narrow",
+                MediaTypes = "Movie",
+                MinRating = 7.0,
+                Count = 8,
+                CooldownDays = 0,
+                SelectionMode = "SmartTaste",
+                CoupleUserIds = "u1,u2",
+                EnableRichDimensions = true,
+            };
+
+            var res = SelectionEngine.SelectDailyItems(rule, catalog, null, today, false, customSeed: 31, profileContextItems: catalog, interactions: interactions, nowUtcOverride: today);
+            Assert.Equal(6, res.Selected.Count);
+            Assert.DoesNotContain(res.Selected, x => x.InternalId <= 4);
+        }
+
+        [Fact]
+        public void BayesianRating_LowVoteLocalTen_DoesNotInheritHighImdbVotes()
+        {
+            var item = new CandidateItem
+            {
+                InternalId = 999,
+                Name = "Skewed Local 10",
+                CommunityRating = 10.0,
+                VoteCount = 2,
+                ImdbRating = 6.0,
+                ImdbVotes = 50000,
+            };
+
+            var eff = SmartRecommender.ComputeBayesianRating(item, poolMeanRating: 7.5);
+            Assert.True(eff < 7.0, $"2-vote local 10.0 must weight heavily toward 50k-vote IMDb 6.0 (~6.6), got {eff:F2}");
+            Assert.True(eff > 6.2, $"Expected weighted rating near 6.6, got {eff:F2}");
+        }
+
+        [Fact]
+        public void LlmCurator_RejectsSinglePick_ForLargeTargetCount()
+        {
+            var recalled = new List<CandidateItem>();
+            for (var i = 1; i <= 15; i++)
+            {
+                recalled.Add(new CandidateItem { InternalId = i, Name = $"Film {i}", MediaType = "Movie", CommunityRating = 8.3, LeadPerson = $"L{i}" });
+            }
+
+            var rule = new PickRule { Name = "Big", MediaTypes = "Movie", Count = 10, MaxPerLeadPerson = 1, UseLlm = true };
+            var singlePickJson = @"{""theme"":""偷懒"",""editorial"":""只选一部"",""picks"":[{""id"":1,""reason"":""唯一一部""}]}";
+            Assert.Null(LlmCurator.ParseAndValidate(singlePickJson, rule, recalled, targetCount: 10));
+        }
+
+        [Fact]
+        public void SameDayIdempotency_WorksWhenEligiblePoolSmallerThanRuleCount()
+        {
+            var today = new DateTime(2026, 12, 19);
+            var catalog = new List<CandidateItem>();
+            for (var i = 1; i <= 5; i++)
+            {
+                catalog.Add(new CandidateItem { InternalId = i, Name = $"Small {i}", MediaType = "Movie", CommunityRating = 8.5, LeadPerson = $"S{i}", DedupKey = $"sm{i}" });
+            }
+
+            var rule = new PickRule { Id = "small_pool", Name = "Small Pool", MediaTypes = "Movie", MinRating = 7.0, Count = 20, CooldownDays = 10, SelectionMode = "Random" };
+            var first = SelectionEngine.SelectDailyItems(rule, catalog, null, today, forceRotate: false, customSeed: 1);
+            Assert.True(first.Rotated);
+            Assert.Equal(5, first.Selected.Count);
+
+            var second = SelectionEngine.SelectDailyItems(rule, catalog, first.UpdatedHistory, today, forceRotate: false, customSeed: 999);
+            Assert.False(second.Rotated);
+            Assert.Equal(first.Selected.Select(x => x.InternalId), second.Selected.Select(x => x.InternalId));
+        }
+
+        [Fact]
+        public void ExternalSignals_WatchlistRss_SkipsWatchedAndDtd_And_FranchiseStemCleansSuffixes()
+        {
+            // 1. Watchlist RSS skips Douban "看过" & Letterboxd <watchedDate>, retains unwatched "想看"
+            var wl = new WatchlistContextInfo();
+            var rssXml =
+                "<rss xmlns:tmdb=\"https://themoviedb.org\" xmlns:letterboxd=\"https://letterboxd.com\">" +
+                "<channel>" +
+                "<item><title>看过 盗梦空间</title><tmdb:movieId>27205</tmdb:movieId></item>" +
+                "<item><title>想看 星际穿越 (2014)</title><tmdb:movieId>157336</tmdb:movieId></item>" +
+                "<item><title>Dune, 2021</title><letterboxd:watchedDate>2026-01-01</letterboxd:watchedDate><tmdb:movieId>438631</tmdb:movieId></item>" +
+                "</channel></rss>";
+            Emby.DailyPicks.Services.ExternalSignalsClient.ParseWatchlistRssXml(rssXml, wl);
+            Assert.DoesNotContain("Movie:27205", wl.TmdbKeys);
+            Assert.DoesNotContain("Movie:438631", wl.TmdbKeys);
+            Assert.Contains("Movie:157336", wl.TmdbKeys);
+            Assert.Contains("星际穿越", wl.NormalizedTitles);
+
+            // 2. Rejects XML with DTD / entity expansion safely (XXE & Billion Laughs guard)
+            var dtdWl = new WatchlistContextInfo();
+            var dtdXml = "<!DOCTYPE lolz [<!ENTITY lol \"lol\">]><rss><channel><item><title>想看 &lol;</title></item></channel></rss>";
+            Emby.DailyPicks.Services.ExternalSignalsClient.ParseWatchlistRssXml(dtdXml, dtdWl);
+            Assert.Empty(dtdWl.NormalizedTitles);
+
+            // 3. ExtractFranchiseStem strips "Collection" / "（系列）" and rejects short ASCII stopwords
+            Assert.Equal("dune", Emby.DailyPicks.Services.ExternalSignalsClient.ExtractFranchiseStem("Dune Collection"));
+            Assert.Equal("沙丘", Emby.DailyPicks.Services.ExternalSignalsClient.ExtractFranchiseStem("沙丘（系列）"));
+            Assert.Equal(string.Empty, Emby.DailyPicks.Services.ExternalSignalsClient.ExtractFranchiseStem("The"));
+            Assert.Equal(string.Empty, Emby.DailyPicks.Services.ExternalSignalsClient.ExtractFranchiseStem("Up"));
+        }
     }
 }

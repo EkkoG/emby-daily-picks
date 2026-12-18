@@ -28,8 +28,8 @@
         <div class="content-primary">
             <div class="dp-header">
                 <div>
-                    <h2 style="margin: 0 0 4px 0;">Daily Picks 每日精选</h2>
-                    <div class="dp-muted">通用多规则精选引擎：支持电影、剧集与混合库，每日自动轮换并写入 Emby 合集 (BoxSet) 或播放列表 (Playlist)。</div>
+                    <h2 style="margin: 0 0 4px 0;">Daily Picks 每日精选 (v6.0)</h2>
+                    <div class="dp-muted">通用多规则四族软饱和智能策展引擎：支持电影、剧集、动漫与收藏库，每日自动轮换并输出至合集 (BoxSet)、播放列表 (Playlist) 或千人千面接口 (VirtualOnly)。</div>
                 </div>
                 <div class="dp-actions">
                     <button is="emby-button" type="button" class="raised" id="btnAddMixedPreset">+ 今日混合推荐(影+剧)</button>
@@ -44,41 +44,48 @@
             <div class="dp-card">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
                     <div>
-                        <strong>LLM 语义策展设置（可选，全局共享）</strong>
-                        <div class="dp-muted">支持任意 OpenAI 兼容接口（OpenAI / DeepSeek / Ollama / 本地网关等），未开启或超时将自动回退纯 SmartTaste 算法。</div>
+                        <strong>LLM 语义策展与向量设置（可选，全局共享）</strong>
+                        <div class="dp-muted">支持任意 OpenAI 兼容接口（OpenAI / DeepSeek / 本地无 Key Ollama 等），未开启或超时自动回退纯 SmartTaste 算法。</div>
                     </div>
                     <div class="dp-actions">
                         <button is="emby-button" type="button" class="raised" id="btnTestLlm">测试 LLM 连通性</button>
                     </div>
                 </div>
-                <div style="margin-bottom:10px;">
-                    <label class="checkboxContainer">
+                <div style="display:flex; flex-wrap:wrap; gap:18px; margin-bottom:10px;">
+                    <label class="checkboxContainer" style="margin:0;">
                         <input is="emby-checkbox" type="checkbox" id="llmEnabled" />
                         <span>启用全局 LLM 语义精排与每日导语</span>
+                    </label>
+                    <label class="checkboxContainer" style="margin:0;">
+                        <input is="emby-checkbox" type="checkbox" id="llmEnableEmbeddings" />
+                        <span>启用增量剧情语义向量 (/v1/embeddings，需同时启用全局 LLM，解锁全库策展指令语义直召)</span>
                     </label>
                 </div>
                 <div id="llmFieldsBox" class="dp-grid">
                     <div class="inputContainer">
-                        <input is="emby-input" id="llmBaseUrl" type="text" label="API Base URL" placeholder="如 https://api.openai.com 或 http://10.10.0.11:8080" />
+                        <input is="emby-input" id="llmBaseUrl" type="text" autocomplete="off" spellcheck="false" label="API Base URL" placeholder="如 https://api.openai.com 或 http://127.0.0.1:11434" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="llmApiKey" type="password" label="API Key" />
+                        <input is="emby-input" id="llmApiKey" type="password" autocomplete="new-password" spellcheck="false" label="API Key（本地无鉴权 Ollama 可留空）" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="llmModel" type="text" label="模型名称 (Model)" placeholder="如 gpt-4o-mini / deepseek-chat" />
+                        <input is="emby-input" id="llmModel" type="text" autocomplete="off" spellcheck="false" label="对话模型 (Model)" placeholder="如 gpt-4o-mini / deepseek-chat" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" id="llmEmbeddingModel" type="text" autocomplete="off" spellcheck="false" label="向量模型（可选，如 text-embedding-3-small / bge-m3）" placeholder="留空默认 text-embedding-3-small" />
                     </div>
                     <div class="selectContainer">
                         <select is="emby-select" id="llmApiStyle" label="接口协议">
-                            <option value="auto">自动兼容（优先 Chat Completions，自动回退 Responses API）</option>
+                            <option value="auto">自动兼容（优先 Chat Completions，协议不匹配时回退 Responses）</option>
                             <option value="chat">OpenAI Chat Completions (/v1/chat/completions)</option>
                             <option value="responses">OpenAI Responses API (/v1/responses)</option>
                         </select>
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="llmTimeout" type="number" min="15" max="180" label="超时秒数（默认 90）" />
+                        <input is="emby-input" id="llmTimeout" type="number" min="15" max="180" label="超时秒数（15~180，默认 90）" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="llmRecallMult" type="number" min="2" max="4" label="粗召回倍数（默认 3，最多 90 候选交给 LLM 精排）" />
+                        <input is="emby-input" id="llmRecallMult" type="number" min="2" max="4" label="粗召回倍数（2~4，默认 3，最多 90 候选）" />
                     </div>
                 </div>
             </div>
@@ -86,17 +93,25 @@
             <div class="dp-card">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
                     <div>
-                        <strong>环境与全网信号（v5.0 可选，全局共享，离线自动跳过）</strong>
-                        <div class="dp-muted">天气使用免费开源 Open-Meteo（免 Key，每日仅请求 1 次）；TMDB 热播需填写 TMDB API Key / Read Access Token（留空关闭）。</div>
+                        <strong>环境与全网外部信号（v6.0 可选，全局共享，离线自动跳过）</strong>
+                        <div class="dp-muted">IMDb 公开票数库与 Open-Meteo 天气均免费免 Key；TMDB Key 解锁每周热播与院线新片前作联动；想看 RSS 支持 Letterboxd / 豆瓣公开订阅。</div>
                     </div>
                     <div class="dp-actions">
-                        <button is="emby-button" type="button" class="raised" id="btnTestExternal">测试天气 / TMDB 连通性</button>
+                        <button is="emby-button" type="button" class="raised" id="btnTestExternal">测试天气 / TMDB / 想看 RSS</button>
                     </div>
                 </div>
-                <div style="margin-bottom:10px;">
-                    <label class="checkboxContainer">
+                <div style="display:flex; flex-wrap:wrap; gap:18px; margin-bottom:10px;">
+                    <label class="checkboxContainer" style="margin:0;">
+                        <input is="emby-checkbox" type="checkbox" id="extEnableImdb" />
+                        <span>启用 IMDb 官方免费票数库（每周流式过滤本地 ID，零 Key，贝叶斯评分更精准）</span>
+                    </label>
+                    <label class="checkboxContainer" style="margin:0;">
                         <input is="emby-checkbox" type="checkbox" id="extWeatherEnabled" />
-                        <span>启用本地实时天气氛围（雨夜悬疑/寒冬治愈/晴夏冒险）</span>
+                        <span>启用本地实时天气氛围（Open-Meteo，雨夜悬疑/寒冬治愈/晴夏冒险）</span>
+                    </label>
+                    <label class="checkboxContainer" style="margin:0;">
+                        <input is="emby-checkbox" type="checkbox" id="extEnableTheatrical" />
+                        <span>启用院线热映/将映前作联动（需填写 TMDB Key）</span>
                     </label>
                 </div>
                 <div class="dp-grid">
@@ -110,7 +125,10 @@
                         <input is="emby-input" id="extWeatherLon" type="text" label="经度 (Longitude)" placeholder="如 121.47" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="extTmdbKey" type="password" label="TMDB API Key / Token（可选，匹配全网本周热播）" placeholder="留空不启用" />
+                        <input is="emby-input" id="extTmdbKey" type="password" autocomplete="new-password" spellcheck="false" label="TMDB API Key / Token（可选）" placeholder="留空不启用" />
+                    </div>
+                    <div class="inputContainer" style="grid-column: 1 / -1;">
+                        <input is="emby-input" id="extWatchlistRss" type="text" autocomplete="off" spellcheck="false" label="外部想看清单 RSS 地址（可选，逗号分隔，如 Letterboxd / 豆瓣 RSS）" placeholder="如 https://letterboxd.com/<user>/rss/" />
                     </div>
                 </div>
             </div>
@@ -154,10 +172,20 @@
                     </div>
                     <div class="selectContainer">
                         <select is="emby-select" id="fSelectionMode" label="推荐算法">
-                            <option value="SmartTaste">智能口味混排 SmartTaste（推荐：TF-IDF画像 + 协同过滤 + 遗珠探索 + MMR多样性）</option>
+                            <option value="SmartTaste">智能口味混排 SmartTaste（推荐：四族软饱和 + 协同过滤 + 贝叶斯评分 + MMR）</option>
                             <option value="Balanced">均衡分桶 Balanced（高分/加权/探索分桶随机）</option>
-                            <option value="TopRated">高分优先 TopRated（按评分与加权优先并轻微轮换）</option>
+                            <option value="TopRated">高分优先 TopRated（贝叶斯评分优先并轻微轮换）</option>
                             <option value="Random">纯随机盲盒 Random（符合条件池内均匀随机）</option>
+                        </select>
+                    </div>
+                    <div class="selectContainer">
+                        <select is="emby-select" id="fLibraryArchetype" label="媒体库场景预设 (Archetype)">
+                            <option value="Auto">自动识别（推荐：自动适配影剧/动漫/纪录片/4K/收藏库）</option>
+                            <option value="Cinema">通用影剧库 (Cinema)</option>
+                            <option value="Anime">动漫番剧库 (Anime)</option>
+                            <option value="Documentary">纪录片库 (Documentary)</option>
+                            <option value="4KShowcase">4K 杜比视界影音试机库 (4KShowcase)</option>
+                            <option value="AdultCollector">个人番号/收藏库 (AdultCollector，关闭影展/节日等无关信号)</option>
                         </select>
                     </div>
                 </div>
@@ -169,16 +197,16 @@
 
                 <div class="dp-grid">
                     <div class="inputContainer">
-                        <input is="emby-input" id="fCount" type="number" min="1" max="500" label="每批数量" />
+                        <input is="emby-input" id="fCount" type="number" min="1" max="500" label="每批数量（1~500）" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="fCooldownDays" type="number" min="0" max="365" label="防重冷却天数（0=不限制）" />
+                        <input is="emby-input" id="fCooldownDays" type="number" min="0" max="365" label="防重冷却天数（0~365，0=不限）" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="fMinRating" type="number" step="0.1" min="0" max="10" label="最低评分（0-10，0=不限）" />
+                        <input is="emby-input" id="fMinRating" type="number" step="0.1" min="0" max="10" label="最低评分（0~10，0=不限）" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="fMaxPerLead" type="number" min="0" max="50" label="同主演/导演上限（0=不限）" />
+                        <input is="emby-input" id="fMaxPerLead" type="number" min="0" max="50" label="同主演/导演上限（0~50，0=不限）" />
                     </div>
                     <div class="inputContainer">
                         <input is="emby-input" id="fMinYear" type="number" min="0" max="2100" label="最早年份（0=不限）" />
@@ -224,13 +252,17 @@
                         </select>
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="fMovieRatio" type="number" min="0" max="100" label="影剧混合时电影占比 %（50=影剧各半，0=自然比例）" />
+                        <input is="emby-input" id="fMovieRatio" type="number" min="0" max="100" label="影剧混合时电影占比 %（50=各半，0=自然比例）" />
                     </div>
                     <div class="inputContainer">
                         <input is="emby-input" id="fDiversity" type="number" step="0.05" min="0" max="0.8" label="MMR 多样性强度（0~0.8，默认 0.35）" />
                     </div>
                     <div class="inputContainer">
-                        <input is="emby-input" id="fExplorePct" type="number" min="0" max="60" label="冷门遗珠 / 探索槽位 %（默认 25%）" />
+                        <input is="emby-input" id="fExplorePct" type="number" min="0" max="60" label="冷门遗珠 / 探索槽位 %（0~60，默认 25%）" />
+                    </div>
+                    <div style="grid-column: 1 / -1;">
+                        <div style="margin-bottom:6px; font-weight:500;">家庭 / 双人观影黄金交集（可选：勾选 2 位及以上用户，自动算双方未看共同最爱；不勾选或仅勾 1 人则关闭）</div>
+                        <div id="fCoupleUsersBox" class="dp-libs"></div>
                     </div>
                 </div>
 
@@ -265,11 +297,11 @@
                     </label>
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fEnableRichDims" />
-                        <span>启用 v5.0 全维度策展增强（24维：节日/影展季/天气/TMDB热播/续集防剧透/大师补完/双片联映/反茧房盲盒/去年同月记忆/剧集续追/洗版重温等）</span>
+                        <span>启用 v6.0 四族软饱和全维度增强（贝叶斯评分/IMDb票数/院线前作/情绪解腻/95分钟轻享/剧集收官/全集里程碑/双厨桥接/口味双生子/真MediaStream音画等）</span>
                     </label>
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fAllowRewatch" />
-                        <span>允许 1~2 个「久违重温 / 4K洗版重温」槽位（超过1年未重看或洗版升级的红心经典）</span>
+                        <span>允许 1~2 个「久违重温 / 4K洗版重温」槽位（超过 1 年未重看或洗版升级的红心经典）</span>
                     </label>
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />

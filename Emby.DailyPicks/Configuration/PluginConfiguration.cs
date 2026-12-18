@@ -36,10 +36,29 @@ namespace Emby.DailyPicks.Configuration
         public string WeatherLongitude { get; set; } = string.Empty;
 
         /// <summary>
-        /// Optional TMDB API Key (v3 API key or v4 Read Access Token) to match weekly global trending movies &amp; TV against local library.
+        /// Optional TMDB API Key (v3 API key or v4 Read Access Token) to match weekly global trending
+        /// and theatrical now_playing/upcoming prequels against local library.
         /// Leave empty to disable cleanly with zero external calls.
         /// </summary>
         public string TmdbApiKey { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Enable weekly free IMDb public ratings dataset (datasets.imdbws.com/title.ratings.tsv.gz, zero API key)
+        /// filtered strictly to local library IMDb IDs for 100% real vote counts &amp; certified hidden gems.
+        /// </summary>
+        public bool EnableImdbDataset { get; set; } = true;
+
+        /// <summary>
+        /// When TmdbApiKey is configured, also fetch theatrical now_playing &amp; upcoming movies once per day
+        /// to surface prequels / earlier entries already in the local library.
+        /// </summary>
+        public bool EnableTheatricalLinks { get; set; } = true;
+
+        /// <summary>
+        /// Optional comma or newline-separated public Watchlist RSS URLs (e.g. Letterboxd / Douban RSS)
+        /// to boost unwatched watchlist items already sitting in the local library.
+        /// </summary>
+        public string WatchlistRssUrls { get; set; } = string.Empty;
     }
 
     public class LlmSettings
@@ -48,10 +67,13 @@ namespace Emby.DailyPicks.Configuration
 
         /// <summary>
         /// OpenAI-compatible base URL, e.g. "https://api.openai.com", "https://api.deepseek.com",
-        /// "http://10.10.0.11:8080", or a full /v1/chat/completions or /v1/responses URL.
+        /// "http://10.10.0.11:8080", or "http://127.0.0.1:11434" (Ollama).
         /// </summary>
         public string ApiBaseUrl { get; set; } = string.Empty;
 
+        /// <summary>
+        /// Optional for keyless local Ollama / vLLM gateways; required for hosted APIs.
+        /// </summary>
         public string ApiKey { get; set; } = string.Empty;
 
         public string Model { get; set; } = "gpt-4o-mini";
@@ -67,6 +89,16 @@ namespace Emby.DailyPicks.Configuration
         /// SmartTaste recall multiplier before LLM reranking (e.g. 3 -> recall up to 90 candidates for 30 picks).
         /// </summary>
         public int RecallMultiplier { get; set; } = 3;
+
+        /// <summary>
+        /// Enable incremental /v1/embeddings semantic vectors for plot/vibe similarity and full-library CuratorPrompt recall.
+        /// </summary>
+        public bool EnableEmbeddings { get; set; } = false;
+
+        /// <summary>
+        /// Optional embedding model name (e.g. "text-embedding-3-small" or Ollama "bge-m3").
+        /// </summary>
+        public string EmbeddingModel { get; set; } = string.Empty;
     }
 
     public class PickRule
@@ -99,6 +131,12 @@ namespace Emby.DailyPicks.Configuration
         /// Comma-separated Emby Library (VirtualFolder) IDs. Empty = all libraries.
         /// </summary>
         public string LibraryIds { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Library archetype preset: "Auto", "Cinema", "Anime", "Documentary", "AdultCollector", or "4KShowcase".
+        /// Automatically adapts feature weights and disables irrelevant signals (e.g. Oscars for AdultCollector).
+        /// </summary>
+        public string LibraryArchetype { get; set; } = "Auto";
 
         /// <summary>
         /// Minimum CommunityRating (0-10 scale). 0 = no limit.
@@ -173,6 +211,12 @@ namespace Emby.DailyPicks.Configuration
         public string ProfileUserId { get; set; } = string.Empty;
 
         /// <summary>
+        /// Optional comma-separated Emby User IDs (2+ users) for Couple / Family Golden Overlap mode:
+        /// scores unwatched items by Nash social welfare sqrt(u1 * u2) across all listed users.
+        /// </summary>
+        public string CoupleUserIds { get; set; } = string.Empty;
+
+        /// <summary>
         /// Target percentage of Movies (0-100) when MediaTypes == "Both".
         /// 50 = balanced 50% Movies / 50% Series; 0 = natural pool ratio.
         /// </summary>
@@ -194,7 +238,7 @@ namespace Emby.DailyPicks.Configuration
         public bool UseLlm { get; set; } = false;
 
         /// <summary>
-        /// Optional natural-language curation instruction for LLM (e.g. tone, vibe, exclusions).
+        /// Optional natural-language curation instruction for LLM (and full-library embedding recall when enabled).
         /// </summary>
         public string CuratorPrompt { get; set; } = string.Empty;
 
@@ -214,13 +258,13 @@ namespace Emby.DailyPicks.Configuration
         public bool EnablePerUserLlm { get; set; } = true;
 
         /// <summary>
-        /// Enable v4.0 rich curation dimensions (Gregorian/Chinese Lunar holidays, season &amp; weekend runtime pacing,
-        /// anniversaries, cast birthdays, post-binge bridge, abandoned negative feedback, nostalgia rewatch, server buzz, cult ratio, region &amp; AV spec).
+        /// Enable v6.0 rich curation dimensions (4-family soft-saturated scoring, holidays/festivals/weather/TMDB/IMDb,
+        /// franchise guard, finale push, binge-fatigue palette cleanser, runtime budget, bridge films, taste twin, etc.).
         /// </summary>
         public bool EnableRichDimensions { get; set; } = true;
 
         /// <summary>
-        /// Allow 1-2 long-unwatched favorited classics (last played >= 1 year ago) back into personalized picks as nostalgia rewatch slots.
+        /// Allow 1-2 long-unwatched or AV-upgraded favorited classics back into personalized picks as rewatch slots.
         /// </summary>
         public bool AllowNostalgiaRewatch { get; set; } = true;
 

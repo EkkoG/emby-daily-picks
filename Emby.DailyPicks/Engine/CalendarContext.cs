@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace Emby.DailyPicks.Engine
 {
@@ -22,7 +23,8 @@ namespace Emby.DailyPicks.Engine
     }
 
     /// <summary>
-    /// Pure offline calendar, Chinese lunisolar holiday, seasonal atmosphere, weekend pacing, and cinema anniversary helper.
+    /// Pure offline calendar, Chinese lunisolar holiday, seasonal atmosphere, festival season,
+    /// weekend pacing, prestige award table, and exact anniversary/birthday helper.
     /// Zero external dependencies (uses System.Globalization.ChineseLunisolarCalendar).
     /// </summary>
     public static class CalendarContext
@@ -39,13 +41,62 @@ namespace Emby.DailyPicks.Engine
 
         private static readonly int[] MilestoneAnniversaries = { 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 75, 80, 90, 100 };
 
+        private static readonly Regex WordUsaRe = new Regex(@"\b(?:usa|u\.s\.a\.|us)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex WordUkRe = new Regex(@"\b(?:uk|u\.k\.)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>
+        /// Curated offline TMDB Movie IDs of iconic Oscar Best Picture, Cannes Palme d'Or,
+        /// Venice Golden Lion, Berlin Golden Bear, and Golden Horse masterpieces.
+        /// </summary>
+        private static readonly Dictionary<string, string> PrestigeAwardMovies =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Movie:238"] = "奥斯卡最佳影片",      // The Godfather
+                ["Movie:240"] = "奥斯卡最佳影片",      // The Godfather Part II
+                ["Movie:424"] = "奥斯卡最佳影片",      // Schindler's List
+                ["Movie:122"] = "奥斯卡最佳影片",      // LOTR: Return of the King
+                ["Movie:496243"] = "奥斯卡&戛纳金棕榈双料", // Parasite
+                ["Movie:545611"] = "奥斯卡最佳影片",   // Everything Everywhere All at Once
+                ["Movie:872585"] = "奥斯卡最佳影片",   // Oppenheimer
+                ["Movie:1422"] = "奥斯卡最佳影片",     // The Departed
+                ["Movie:6977"] = "奥斯卡最佳影片",     // No Country for Old Men
+                ["Movie:274"] = "奥斯卡最佳影片",      // Silence of the Lambs
+                ["Movie:13"] = "奥斯卡最佳影片",       // Forrest Gump
+                ["Movie:98"] = "奥斯卡最佳影片",       // Gladiator
+                ["Movie:194662"] = "奥斯卡最佳影片",   // Birdman
+                ["Movie:376867"] = "奥斯卡最佳影片",   // Moonlight
+                ["Movie:490132"] = "奥斯卡最佳影片",   // Green Book
+                ["Movie:680"] = "戛纳金棕榈",          // Pulp Fiction
+                ["Movie:103"] = "戛纳金棕榈",          // Taxi Driver
+                ["Movie:28"] = "戛纳金棕榈",           // Apocalypse Now
+                ["Movie:505192"] = "戛纳金棕榈",       // Shoplifters
+                ["Movie:915935"] = "戛纳金棕榈",       // Anatomy of a Fall
+                ["Movie:1064213"] = "戛纳金棕榈&奥斯卡", // Anora
+                ["Movie:10997"] = "戛纳金棕榈",        // Farewell My Concubine
+                ["Movie:129"] = "柏林金熊&奥斯卡",     // Spirited Away
+                ["Movie:548"] = "威尼斯金狮",          // Rashomon
+                ["Movie:475557"] = "威尼斯金狮",       // Joker
+                ["Movie:792307"] = "威尼斯金狮",       // Poor Things
+                ["Movie:15"] = "影史 Sight & Sound 殿堂", // Citizen Kane
+                ["Movie:843"] = "影史 Sight & Sound 殿堂", // In the Mood for Love
+                ["Movie:25538"] = "金马最佳剧情片",    // Yi Yi
+                ["Movie:11216"] = "戛纳评委会大奖",    // Cinema Paradiso
+                ["Movie:539"] = "影史殿堂经典",        // Psycho
+            };
+
+        public static string LookupPrestigeAward(string tmdbKey)
+        {
+            if (string.IsNullOrWhiteSpace(tmdbKey)) return string.Empty;
+            return PrestigeAwardMovies.TryGetValue(tmdbKey.Trim(), out var label) ? label : string.Empty;
+        }
+
         public static CalendarContextInfo Build(DateTime dateLocal)
         {
             var d = dateLocal.Date;
             var dow = d.DayOfWeek;
             var dateText = $"{d:yyyy-MM-dd} {DayOfWeekZh[(int)dow]}";
 
-            var (lunarMonth, lunarDay, isLeap, isLunarNewYearsEve, lunarText) = GetLunarDate(d);
+            var (_, _, _, _, lunarText) = GetLunarDate(d);
             var (season, seasonKeywords, seasonHint) = GetSeasonInfo(d.Month);
             var (holidayLabel, holidayKeywords, holidayHint, isHolidayLeisure) = DetectHolidayOrUpcoming(d);
             var (festivalLabel, festivalRegions, festivalGenres, festivalHint) = GetFestivalSeason(d);
@@ -85,50 +136,51 @@ namespace Emby.DailyPicks.Engine
             };
         }
 
+        /// <summary>
+        /// Computes exact nearest-year anniversary across {year-1, year, year+1} so Dec 28 / Jan 1
+        /// and leap-year boundaries never misfire. Milestone notes are scoped to a 30-day window
+        /// (not 365-day year-round spam).
+        /// </summary>
         public static string ComputeAnniversaryNote(DateTime? premiereDateUtc, int? productionYear, DateTime todayLocal)
         {
-            var year = productionYear ?? premiereDateUtc?.Year;
-            if (!year.HasValue || year.Value < 1920)
+            var releaseYear = premiereDateUtc?.Year ?? productionYear;
+            if (!releaseYear.HasValue || releaseYear.Value < 1920)
             {
                 return string.Empty;
             }
 
-            var diff = todayLocal.Year - year.Value;
-            if (diff < 10)
-            {
-                return string.Empty;
-            }
-
-            var isMilestone = MilestoneAnniversaries.Contains(diff);
-            var isThisWeek = false;
+            var today = todayLocal.Date;
             if (premiereDateUtc.HasValue)
             {
                 var p = premiereDateUtc.Value;
-                try
+                var (nearestDate, dayDelta) = FindNearestAnnualDate(p.Month, p.Day, today);
+                var diff = nearestDate.Year - releaseYear.Value;
+                if (diff < 10) return string.Empty;
+
+                var isMilestone = MilestoneAnniversaries.Contains(diff);
+                if (isMilestone && dayDelta <= 7)
                 {
-                    var thisYearAnniv = new DateTime(todayLocal.Year, p.Month, Math.Min(p.Day, DateTime.DaysInMonth(todayLocal.Year, p.Month)));
-                    var dayDelta = Math.Abs((thisYearAnniv - todayLocal.Date).TotalDays);
-                    isThisWeek = dayDelta <= 7 || dayDelta >= 358;
+                    return $"历史上的本周上映 · {diff}周年纪念({releaseYear.Value})";
                 }
-                catch
+
+                if (isMilestone && dayDelta <= 30)
                 {
-                    isThisWeek = false;
+                    return $"上映{diff}周年纪念月({releaseYear.Value})";
                 }
+
+                if (dayDelta <= 7 && diff >= 15)
+                {
+                    return $"历史上的本周上映({releaseYear.Value})";
+                }
+
+                return string.Empty;
             }
 
-            if (isMilestone && isThisWeek)
+            // No exact PremiereDate: only show milestone note during Jan/Dec cinema retrospective windows
+            var fallbackDiff = today.Year - releaseYear.Value;
+            if (fallbackDiff >= 20 && MilestoneAnniversaries.Contains(fallbackDiff) && (today.Month == 1 || today.Month == 12))
             {
-                return $"历史上的本周上映 · {diff}周年纪念({year.Value})";
-            }
-
-            if (isMilestone)
-            {
-                return $"上映{diff}周年纪念({year.Value})";
-            }
-
-            if (isThisWeek && diff >= 15)
-            {
-                return $"历史上的本周上映({year.Value})";
+                return $"上映{fallbackDiff}周年纪念({releaseYear.Value})";
             }
 
             return string.Empty;
@@ -141,17 +193,30 @@ namespace Emby.DailyPicks.Engine
                 return false;
             }
 
-            try
+            var b = birthDate.Value;
+            var (_, dayDelta) = FindNearestAnnualDate(b.Month, b.Day, todayLocal.Date);
+            return dayDelta <= Math.Max(0, windowDays);
+        }
+
+        private static (DateTime NearestDate, int DayDelta) FindNearestAnnualDate(int month, int day, DateTime today)
+        {
+            DateTime bestDate = today;
+            var bestDelta = int.MaxValue;
+            for (var y = today.Year - 1; y <= today.Year + 1; y++)
             {
-                var b = birthDate.Value;
-                var target = new DateTime(todayLocal.Year, b.Month, Math.Min(b.Day, DateTime.DaysInMonth(todayLocal.Year, b.Month)));
-                var delta = Math.Abs((target - todayLocal.Date).TotalDays);
-                return delta <= windowDays || delta >= (365 - windowDays);
+                if (y < 1 || y > 9999) continue;
+                var clampedMonth = Math.Max(1, Math.Min(12, month));
+                var clampedDay = Math.Max(1, Math.Min(day, DateTime.DaysInMonth(y, clampedMonth)));
+                var candidate = new DateTime(y, clampedMonth, clampedDay);
+                var delta = Math.Abs((candidate - today).Days);
+                if (delta < bestDelta)
+                {
+                    bestDelta = delta;
+                    bestDate = candidate;
+                }
             }
-            catch
-            {
-                return false;
-            }
+
+            return (bestDate, bestDelta);
         }
 
         public static string NormalizeRegion(IEnumerable<string> productionLocations)
@@ -176,13 +241,13 @@ namespace Emby.DailyPicks.Engine
                     return "日韩";
                 }
 
-                if (s.Contains("united states") || s.Contains("usa") || s.Contains("canada") ||
+                if (s.Contains("united states") || WordUsaRe.IsMatch(s) || s.Contains("canada") ||
                     s.Contains("australia") || s.Contains("new zealand") || s.Contains("美国") || s.Contains("加拿大"))
                 {
                     return "北美";
                 }
 
-                if (s.Contains("united kingdom") || s.Contains("uk") || s.Contains("france") || s.Contains("germany") ||
+                if (s.Contains("united kingdom") || WordUkRe.IsMatch(s) || s.Contains("france") || s.Contains("germany") ||
                     s.Contains("italy") || s.Contains("spain") || s.Contains("sweden") || s.Contains("denmark") ||
                     s.Contains("norway") || s.Contains("poland") || s.Contains("russia") || s.Contains("ireland") ||
                     s.Contains("英国") || s.Contains("法国") || s.Contains("德国") || s.Contains("意大利") || s.Contains("西班牙"))
@@ -191,7 +256,8 @@ namespace Emby.DailyPicks.Engine
                 }
 
                 if (s.Contains("india") || s.Contains("thailand") || s.Contains("iran") || s.Contains("argentina") ||
-                    s.Contains("mexico") || s.Contains("brazil") || s.Contains("印度") || s.Contains("泰国") || s.Contains("阿根廷"))
+                    s.Contains("mexico") || s.Contains("brazil") || s.Contains("israel") ||
+                    s.Contains("印度") || s.Contains("泰国") || s.Contains("阿根廷"))
                 {
                     return "其他国际";
                 }
@@ -210,8 +276,8 @@ namespace Emby.DailyPicks.Engine
                 return (
                     "奥斯卡颁奖季",
                     new[] { "北美", "欧洲" },
-                    new[] { "剧情", "传记", "历史", "战争", "犯罪" },
-                    "正值奥斯卡颁奖季，可适当点缀欧美高分剧情、传记与影史颁奖季力作");
+                    new[] { "传记", "历史", "战争", "犯罪", "Biography", "History", "War", "Crime" },
+                    "正值奥斯卡颁奖季，可适当点缀欧美高分传记、历史与影史颁奖季力作");
             }
 
             if (m == 5)
@@ -219,7 +285,7 @@ namespace Emby.DailyPicks.Engine
                 return (
                     "戛纳电影节季",
                     new[] { "欧洲", "日韩", "华语", "其他国际" },
-                    new[] { "剧情", "文艺", "犯罪", "悬疑" },
+                    new[] { "文艺", "犯罪", "悬疑", "Mystery", "Crime", "Art" },
                     "五月戛纳影展季，可适当点缀作者导演与欧洲/亚洲艺术口碑佳作");
             }
 
@@ -228,8 +294,8 @@ namespace Emby.DailyPicks.Engine
                 return (
                     "威尼斯/多伦多影展季",
                     new[] { "欧洲", "北美", "其他国际" },
-                    new[] { "剧情", "悬疑", "惊悚", "科幻", "传记" },
-                    "秋季威尼斯与多伦多影展季，适合点缀国际视野高分剧情与风格化新作");
+                    new[] { "悬疑", "惊悚", "科幻", "传记", "Mystery", "Thriller", "Sci-Fi", "Biography" },
+                    "秋季威尼斯与多伦多影展季，适合点缀国际视野高分风格化佳作");
             }
 
             if (m == 11)
@@ -237,8 +303,8 @@ namespace Emby.DailyPicks.Engine
                 return (
                     "金马/金鸡华语影展季",
                     new[] { "华语" },
-                    new[] { "剧情", "犯罪", "历史", "家庭", "爱情" },
-                    "十一月华语影展季，可适当点缀华语高口碑剧情、港台经典与年代力作");
+                    new[] { "犯罪", "历史", "家庭", "爱情", "Crime", "History", "Family", "Romance" },
+                    "十一月华语影展季，可适当点缀华语高口碑、港台经典与年代力作");
             }
 
             return (string.Empty, Array.Empty<string>(), Array.Empty<string>(), string.Empty);
@@ -247,17 +313,16 @@ namespace Emby.DailyPicks.Engine
         private static (string Season, string[] Keywords, string Hint) GetSeasonInfo(int month)
         {
             if (month >= 3 && month <= 5)
-                return ("春季", new[] { "爱情", "青春", "文艺", "音乐", "家庭" }, "春日气息，可适当点缀温柔治愈或青春成长佳作");
+                return ("春季", new[] { "爱情", "青春", "文艺", "音乐", "Romance", "Music" }, "春日气息，可适当点缀温柔治愈或青春成长佳作");
             if (month >= 6 && month <= 8)
-                return ("夏季", new[] { "冒险", "科幻", "动作", "喜剧", "动画", "惊悚" }, "盛夏时节，适合节奏畅快、公路冒险或清凉惊悚题材");
+                return ("夏季", new[] { "冒险", "科幻", "动作", "动画", "惊悚", "Adventure", "Sci-Fi", "Action", "Animation", "Thriller" }, "盛夏时节，适合节奏畅快、公路冒险或清凉惊悚题材");
             if (month >= 9 && month <= 11)
-                return ("秋季", new[] { "悬疑", "剧情", "历史", "犯罪", "传记" }, "秋意渐浓，适合余味悠长的剧情片、悬疑推理与年代佳作");
-            return ("冬季", new[] { "家庭", "奇幻", "悬疑", "温暖", "爱情", "剧情" }, "冬日氛围，可适当点缀温暖治愈、壁炉悬疑或厚重质感长片");
+                return ("秋季", new[] { "悬疑", "历史", "犯罪", "传记", "Mystery", "History", "Crime", "Biography" }, "秋意渐浓，适合余味悠长的悬疑推理与年代佳作");
+            return ("冬季", new[] { "家庭", "奇幻", "悬疑", "温暖", "Family", "Fantasy", "Mystery" }, "冬日氛围，可适当点缀温暖治愈、壁炉悬疑或厚重质感长片");
         }
 
         private static (string Label, string[] Keywords, string Hint, bool IsLeisure) DetectHolidayOrUpcoming(DateTime date)
         {
-            // Check exact date first, then 1..3 days ahead for gentle warm-up
             for (var offset = 0; offset <= 3; offset++)
             {
                 var probe = date.AddDays(offset);
@@ -279,49 +344,47 @@ namespace Emby.DailyPicks.Engine
 
         private static (string Name, string[] Keywords, string Hint, bool IsLeisure)? MatchExactHoliday(DateTime d)
         {
-            // 1. Chinese Lunar Holidays (100% exact via ChineseLunisolarCalendar)
             var (lMonth, lDay, isLeap, isEve, _) = GetLunarDate(d);
             if (isEve)
-                return ("除夕", new[] { "喜剧", "家庭", "动画", "温暖" }, "团圆守岁适合合家欢喜剧与温暖经典", true);
+                return ("除夕", new[] { "喜剧", "家庭", "动画", "Comedy", "Family", "Animation" }, "团圆守岁适合合家欢喜剧与温暖经典", true);
             if (!isLeap)
             {
                 if (lMonth == 1 && lDay >= 1 && lDay <= 5)
-                    return ("春节假期", new[] { "喜剧", "家庭", "动作", "奇幻", "冒险" }, "新春长假适合热闹喜剧、大片与一口气刷好剧", true);
+                    return ("春节假期", new[] { "喜剧", "家庭", "动作", "奇幻", "冒险", "Comedy", "Family", "Action", "Fantasy", "Adventure" }, "新春长假适合热闹喜剧、大片与一口气刷好剧", true);
                 if (lMonth == 1 && lDay == 15)
-                    return ("元宵节", new[] { "家庭", "喜剧", "古装", "奇幻" }, "花灯佳节适合温暖或华语古韵题材", false);
+                    return ("元宵节", new[] { "家庭", "喜剧", "古装", "奇幻", "Family", "Comedy", "Fantasy" }, "花灯佳节适合温暖或华语古韵题材", false);
                 if (lMonth == 5 && lDay == 5)
-                    return ("端午节", new[] { "历史", "动作", "冒险", "剧情" }, "端午小长假适合历史质感与高能剧集", true);
+                    return ("端午节", new[] { "历史", "动作", "冒险", "History", "Action", "Adventure" }, "端午小长假适合历史质感与高能剧集", true);
                 if (lMonth == 7 && lDay == 7)
-                    return ("七夕节", new[] { "爱情", "浪漫", "音乐", "剧情" }, "七夕可点缀高口碑爱情与细腻情感片", false);
+                    return ("七夕节", new[] { "爱情", "浪漫", "音乐", "Romance", "Music" }, "七夕可点缀高口碑爱情与细腻情感片", false);
                 if (lMonth == 8 && lDay == 15)
-                    return ("中秋节", new[] { "家庭", "剧情", "温暖", "动画" }, "中秋团圆夜适合温情家庭、月亮意象或经典华语片", true);
+                    return ("中秋节", new[] { "家庭", "温暖", "动画", "Family", "Animation" }, "中秋团圆夜适合温情家庭、月亮意象或经典华语片", true);
                 if (lMonth == 9 && lDay == 9)
-                    return ("重阳节", new[] { "家庭", "历史", "剧情" }, "秋高气爽适合年代与亲情佳作", false);
+                    return ("重阳节", new[] { "家庭", "历史", "Family", "History" }, "秋高气爽适合年代与亲情佳作", false);
                 if (lMonth == 12 && lDay == 8)
-                    return ("腊八节", new[] { "家庭", "剧情", "温暖" }, "寒冬腊八适合温暖烟火气题材", false);
+                    return ("腊八节", new[] { "家庭", "温暖", "Family" }, "寒冬腊八适合温暖烟火气题材", false);
             }
 
-            // 2. Gregorian Holidays
             var m = d.Month;
             var day = d.Day;
             if (m == 1 && day == 1)
-                return ("元旦", new[] { "喜剧", "冒险", "科幻", "励志", "剧情" }, "新年伊始适合振奋人心或经典必看之作", true);
+                return ("元旦", new[] { "喜剧", "冒险", "科幻", "Comedy", "Adventure", "Sci-Fi" }, "新年伊始适合振奋人心或经典必看之作", true);
             if (m == 2 && day == 14)
-                return ("情人节", new[] { "爱情", "浪漫", "音乐", "喜剧" }, "情人节适合点缀经典爱情与浪漫喜剧", false);
+                return ("情人节", new[] { "爱情", "浪漫", "音乐", "喜剧", "Romance", "Music", "Comedy" }, "情人节适合点缀经典爱情与浪漫喜剧", false);
             if (m == 4 && (day == 4 || day == 5))
-                return ("清明假期", new[] { "剧情", "历史", "文艺", "家庭" }, "清明小长假适合深沉余韵或人间温情佳作", true);
+                return ("清明假期", new[] { "历史", "文艺", "家庭", "History", "Family" }, "清明小长假适合深沉余韵或人间温情佳作", true);
             if (m == 5 && day >= 1 && day <= 3)
-                return ("五一假期", new[] { "冒险", "动作", "科幻", "喜剧" }, "五一长假适合爽片大片与连刷高分剧", true);
+                return ("五一假期", new[] { "冒险", "动作", "科幻", "喜剧", "Adventure", "Action", "Sci-Fi", "Comedy" }, "五一长假适合爽片大片与连刷高分剧", true);
             if (m == 6 && day == 1)
-                return ("儿童节", new[] { "动画", "奇幻", "冒险", "喜剧" }, "可点缀宫崎骏/皮克斯等全年龄高分动画神作", false);
+                return ("儿童节", new[] { "动画", "奇幻", "冒险", "Animation", "Fantasy", "Adventure" }, "可点缀宫崎骏/皮克斯等全年龄高分动画神作", false);
             if (m == 10 && day >= 1 && day <= 7)
-                return ("国庆长假", new[] { "历史", "动作", "科幻", "剧情", "战争" }, "黄金周时间充裕，适合史诗长片与高分长剧", true);
+                return ("国庆长假", new[] { "历史", "动作", "科幻", "战争", "History", "Action", "Sci-Fi", "War" }, "黄金周时间充裕，适合史诗长片与高分长剧", true);
             if (m == 10 && day == 31)
-                return ("万圣节", new[] { "恐怖", "惊悚", "悬疑", "奇幻" }, "万圣夜可点缀高口碑悬疑惊悚或暗黑奇幻佳作", false);
+                return ("万圣节", new[] { "恐怖", "惊悚", "悬疑", "奇幻", "Horror", "Thriller", "Mystery" }, "万圣夜可点缀高口碑悬疑惊悚或暗黑奇幻佳作", false);
             if (m == 12 && (day == 24 || day == 25))
-                return (day == 24 ? "平安夜" : "圣诞节", new[] { "家庭", "爱情", "奇幻", "喜剧", "动画" }, "圣诞氛围适合温暖治愈、冬日奇幻或浪漫经典", false);
+                return (day == 24 ? "平安夜" : "圣诞节", new[] { "家庭", "爱情", "奇幻", "喜剧", "动画", "Family", "Romance", "Fantasy", "Comedy", "Animation" }, "圣诞氛围适合温暖治愈、冬日奇幻或浪漫经典", false);
             if (m == 12 && day == 31)
-                return ("跨年夜", new[] { "音乐", "喜剧", "剧情", "冒险" }, "辞旧迎新之夜适合情绪饱满的年度级经典", true);
+                return ("跨年夜", new[] { "音乐", "喜剧", "冒险", "Music", "Comedy", "Adventure" }, "辞旧迎新之夜适合情绪饱满的年度级经典", true);
 
             return null;
         }
@@ -356,7 +419,6 @@ namespace Emby.DailyPicks.Engine
                     }
                 }
 
-                // New Year's Eve: tomorrow is Lunar Jan 1
                 var tomorrow = date.AddDays(1);
                 var isEve = tomorrow <= cal.MaxSupportedDateTime &&
                             cal.GetMonth(tomorrow) == 1 &&

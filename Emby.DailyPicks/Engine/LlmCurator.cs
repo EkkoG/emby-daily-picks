@@ -30,15 +30,25 @@ namespace Emby.DailyPicks.Engine
 
         private static readonly string[] DayOfWeekZh = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
 
+        private static readonly HashSet<string> MicroThemeStopwords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "based on novel or book", "duringcreditsstinger", "aftercreditsstinger", "sequel", "remake",
+            "woman director", "anime", "based on comic", "based on manga", "based on true story",
+            "murder", "friendship", "family", "love", "revenge", "biography", "independent film",
+            "male friendship", "female friendship", "teenager", "high school", "police", "hospital",
+            "new york city", "los angeles", "london", "paris", "tokyo", "1980s", "1990s", "2000s",
+            "violence", "death", "father son relationship", "mother daughter relationship",
+        };
+
         public static string SystemPrompt =>
             "你是一位品位出众、阅片无数的私人影视策展主编（类似豆瓣/Criterion 资深影评编辑）。\n" +
-            "你的任务是从系统粗召回的真实媒体库候选列表中，结合今日历法/节日/影展季/本地天气/季节节奏、用户口味代表作、最近刚看完的作品以及策展指令，精选出指定数量的今日推荐，并撰写一段有质感的今日策展导语。\n\n" +
+            "你的任务是从系统粗召回的真实媒体库候选列表中，结合今日历法/节日/影展季/本地天气/隐藏微主题、用户口味代表作、最近刚看完的作品以及策展指令，精选出指定数量的今日推荐，并撰写一段有质感的今日策展导语。\n\n" +
             "严格规则：\n" +
             "1. 你只能从候选列表 `candidates` 中挑选真实存在的 `id`，严禁编造或修改任何 `id`。\n" +
             "2. 严格遵守数量要求 `target_count`（若指定了 `movie_quota` 与 `series_quota`，务必严格满足电影与剧集的数量配比）。\n" +
-            "3. 注重整体调性协调、地区与情绪调色盘搭配：兼顾硬核烧脑、轻松解压、视觉奇观与情感共鸣，避免一整屏沉重压抑或画风割裂（如无明确需求，勿把低龄少儿动画或剪辑水片混入严肃影单）；参考评分时请兼顾 `votes`（评分人数）与 `eff_rating`（贝叶斯加权分），不要把标有「小样本高分」的 10.0 冷门片误当成影史公认神作。\n" +
-            "4. 善用全维度上下文彩蛋但克制自然：若 `calendar_context` 含节日/影展季或 `weather_context` 含雨雪天气，可点缀 15%~25% 应景片；若候选带有 `signals`（如系列续集追看、大师/常追影人补完、顶配洗版重温、反茧房拓圈盲盒、去年同月口味记忆、剧集回血续追、全网TMDB热播、周年纪念、主演/导演生日、友邻热看、高红心小众神作、吃灰遗珠、刚看完接档等），优先挑出最出彩的几部并在导语或入选理由中自然点出。\n" +
-            "5. 【影迷双片联映 Double Feature】：当 `target_count >= 10` 时，请在所选片单中刻意安排 1~2 组有趣的「双片联映」搭配（如同一导演/主创的不同时期对照、主题镜像互文、或紧张悬疑+轻松喜剧的解腻组合），并在 `editorial` 导语中自然点出至少一组双片联映推荐，同时在对应两部影片的 `reason` 中标明联映呼应。\n" +
+            "3. 注重整体调性协调、地区与情绪调色盘搭配：兼顾硬核烧脑、轻松解压、视觉奇观与情感共鸣，避免一整屏沉重压抑或画风割裂（如无明确需求，勿把低龄少儿动画或剪辑水片混入严肃影单）；参考评分时兼顾 `votes`（评分人数）与贝叶斯校准分，切勿把标有「小样本虚高」的冷门片当成公认神作。\n" +
+            "4. 善用上下文彩蛋但克制自然：若候选带有 `signals`（如院线续作前作联动、想看清单库内已就绪、仅剩几集收官、全集只差1部、双厨桥接片、情绪解腻、95分钟轻享、系列续集追看、顶配洗版重温、反茧房拓圈、口碑两极、口味双生子、周年纪念、主创生日、认证高分遗珠等），优先挑出最出彩的几部并在导语或入选理由中自然点出。\n" +
+            "5. 【影迷双片联映 Double Feature】：当 `target_count >= 10` 时，请在所选片单中刻意安排 1~2 组有趣的「双片联映」搭配（如同一导演/主创对照、隐藏微主题互文、或紧张悬疑+轻松喜剧解腻组合），并在 `editorial` 导语中自然点出至少一组双片联映推荐，同时在对应两部影片的 `reason` 中标明联映呼应。\n" +
             "6. 必须严格遵守用户的 `curator_prompt`（策展指令）。\n" +
             "7. 仅输出一个合法的 JSON 对象，不要 markdown 代码块，不要多余解释，全部使用简体中文：\n" +
             "{\n" +
@@ -58,39 +68,33 @@ namespace Emby.DailyPicks.Engine
             IReadOnlyList<CandidateItem> recentFinished = null,
             ExternalContextInfo externalContext = null)
         {
-            var isMixed = string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase);
+            if (rule == null) throw new ArgumentNullException(nameof(rule));
+            recalledCandidates = recalledCandidates ?? Array.Empty<CandidateItem>();
+
+            var isMixed = string.Equals((rule.MediaTypes ?? "").Trim(), "Both", StringComparison.OrdinalIgnoreCase);
             var moviePct = Math.Max(0, Math.Min(100, rule.MovieRatioPercent));
             var movieQuota = (isMixed && moviePct > 0 && moviePct < 100)
-                ? (int)Math.Round(targetCount * (moviePct / 100.0))
+                ? (int)Math.Round(targetCount * (moviePct / 100.0), MidpointRounding.AwayFromZero)
                 : -1;
             var seriesQuota = movieQuota >= 0 ? Math.Max(0, targetCount - movieQuota) : -1;
             var cal = rule.EnableRichDimensions ? CalendarContext.Build(todayLocal) : null;
+            var archetype = SmartRecommender.ResolveArchetype(rule, recalledCandidates);
 
             var sb = new StringBuilder(6144);
             sb.Append("{\n");
             sb.Append($"  \"rule_name\": {JsonString(rule.Name)},\n");
+            sb.Append($"  \"library_archetype\": {JsonString(archetype)},\n");
             sb.Append($"  \"today\": {JsonString(todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " " + DayOfWeekZh[(int)todayLocal.DayOfWeek])},\n");
-            if (cal != null)
+
+            if (cal != null && !string.Equals(archetype, "AdultCollector", StringComparison.OrdinalIgnoreCase))
             {
                 sb.Append("  \"calendar_context\": {");
                 sb.Append($"\"lunar\":{JsonString(cal.LunarText)},");
                 sb.Append($"\"season\":{JsonString(cal.Season)},");
                 sb.Append($"\"rhythm\":{JsonString(cal.DayRhythm)}");
-                if (!string.IsNullOrEmpty(cal.HolidayLabel))
-                {
-                    sb.Append($",\"holiday\":{JsonString(cal.HolidayLabel)}");
-                }
-
-                if (!string.IsNullOrEmpty(cal.FestivalLabel))
-                {
-                    sb.Append($",\"festival_season\":{JsonString(cal.FestivalLabel)}");
-                }
-
-                if (!string.IsNullOrEmpty(cal.MoodGuidance))
-                {
-                    sb.Append($",\"mood_hint\":{JsonString(cal.MoodGuidance)}");
-                }
-
+                if (!string.IsNullOrEmpty(cal.HolidayLabel)) sb.Append($",\"holiday\":{JsonString(cal.HolidayLabel)}");
+                if (!string.IsNullOrEmpty(cal.FestivalLabel)) sb.Append($",\"festival_season\":{JsonString(cal.FestivalLabel)}");
+                if (!string.IsNullOrEmpty(cal.MoodGuidance)) sb.Append($",\"mood_hint\":{JsonString(cal.MoodGuidance)}");
                 sb.Append("},\n");
             }
 
@@ -102,6 +106,13 @@ namespace Emby.DailyPicks.Engine
                 sb.Append($"\"condition\":{JsonString(weather.ConditionLabel)},");
                 sb.Append($"\"mood_hint\":{JsonString(weather.MoodHint)}");
                 sb.Append("},\n");
+            }
+
+            // Detect hidden micro-theme cluster from local TMDB keywords (if >= 3 recalled candidates share a keyword)
+            var microTheme = DetectMicroThemeCluster(recalledCandidates);
+            if (!string.IsNullOrEmpty(microTheme))
+            {
+                sb.Append($"  \"micro_theme_hint\": {JsonString(microTheme)},\n");
             }
 
             sb.Append($"  \"target_count\": {targetCount},\n");
@@ -158,11 +169,11 @@ namespace Emby.DailyPicks.Engine
                 var yearStr = c.ProductionYear.HasValue
                     ? c.ProductionYear.Value.ToString(CultureInfo.InvariantCulture)
                     : "null";
-                var genresStr = c.Genres != null ? string.Join(",", c.Genres.Take(4)) : string.Empty;
+                var genresStr = c.Genres != null ? string.Join(",", c.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).Take(4)) : string.Empty;
                 var castStr = c.People != null && c.People.Count > 0
-                    ? string.Join(",", c.People.Take(3))
+                    ? string.Join(",", c.People.Where(p => !string.IsNullOrWhiteSpace(p)).Take(3))
                     : (c.LeadPerson ?? string.Empty);
-                var tagsStr = c.Tags != null ? string.Join(",", c.Tags.Take(4)) : string.Empty;
+                var tagsStr = c.Tags != null ? string.Join(",", c.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Take(4)) : string.Empty;
                 var ov = TrimSnippet(c.OverviewSnippet, 80);
 
                 sb.Append("    {");
@@ -171,9 +182,10 @@ namespace Emby.DailyPicks.Engine
                 sb.Append($"\"title\":{JsonString(TrimSnippet(c.Name, 42))},");
                 sb.Append($"\"year\":{yearStr},");
                 sb.Append($"\"rating\":{ratingStr},");
-                if (c.VoteCount.HasValue && c.VoteCount.Value > 0)
+                var bestVotes = Math.Max(c.ImdbVotes ?? 0, c.VoteCount ?? 0);
+                if (bestVotes > 0)
                 {
-                    sb.Append($"\"votes\":{c.VoteCount.Value},");
+                    sb.Append($"\"votes\":{bestVotes},");
                 }
 
                 if (c.EffectiveRating.HasValue && c.CommunityRating.HasValue &&
@@ -182,55 +194,23 @@ namespace Emby.DailyPicks.Engine
                 {
                     sb.Append($"\"eff_rating\":{c.EffectiveRating.Value.ToString("0.0", CultureInfo.InvariantCulture)},");
                 }
-                if (c.RuntimeMinutes.HasValue && c.RuntimeMinutes.Value > 0)
-                {
-                    sb.Append($"\"min\":{c.RuntimeMinutes.Value},");
-                }
 
-                if (!string.IsNullOrEmpty(c.Region))
-                {
-                    sb.Append($"\"region\":{JsonString(c.Region)},");
-                }
-
-                if (!string.IsNullOrEmpty(c.QualityBadge))
-                {
-                    sb.Append($"\"spec\":{JsonString(c.QualityBadge)},");
-                }
+                if (c.RuntimeMinutes.HasValue && c.RuntimeMinutes.Value > 0) sb.Append($"\"min\":{c.RuntimeMinutes.Value},");
+                if (!string.IsNullOrEmpty(c.Region)) sb.Append($"\"region\":{JsonString(c.Region)},");
+                if (!string.IsNullOrEmpty(c.QualityBadge)) sb.Append($"\"spec\":{JsonString(c.QualityBadge)},");
 
                 sb.Append($"\"plays\":{c.GlobalPlayUsers},");
                 sb.Append($"\"genres\":{JsonString(genresStr)},");
                 sb.Append($"\"cast\":{JsonString(castStr)}");
 
-                var signals = new List<string>();
-                if (c.IsFranchiseNext) signals.Add($"系列续集追看({c.FranchiseName}第{c.FranchiseOrder}部)");
-                if (!string.IsNullOrEmpty(c.FilmographyGapCreator)) signals.Add($"大师/常追影人补完({c.FilmographyGapCreator})");
-                if (c.IsUpgradeRewatch) signals.Add(string.IsNullOrEmpty(c.QualityBadge) ? "顶配洗版重温" : $"顶配洗版重温({c.QualityBadge})");
-                else if (c.IsNostalgiaRewatch) signals.Add("久违重温红心经典");
-                if (c.IsSeriesCatchup) signals.Add(string.IsNullOrEmpty(c.SeriesCatchupNote) ? "高分剧集回血续追" : $"剧集续追({c.SeriesCatchupNote})");
-                if (c.IsTmdbTrending) signals.Add("全网TMDB本周热播×库内已有");
-                if (c.IsAntiBubbleWildcard) signals.Add(string.IsNullOrEmpty(c.WildcardReason) ? "反茧房拓圈盲盒" : $"反茧房拓圈({c.WildcardReason})");
-                if (c.IsSeasonalMemoryMatch) signals.Add("去年同月口味记忆");
-                if (!string.IsNullOrEmpty(c.AnniversaryNote)) signals.Add(c.AnniversaryNote);
-                if (!string.IsNullOrEmpty(c.BirthdayPersonNote)) signals.Add(c.BirthdayPersonNote);
-                if (c.RecentPeerPlayUsers >= 2) signals.Add($"友邻近14天热看({c.RecentPeerPlayUsers}人)");
-                if (c.IsCultGem) signals.Add("高红心率小众神作");
-                if (c.IsDustyGem) signals.Add("吃灰高分遗珠");
-                if (c.IsPostBingeMatch) signals.Add("刚看完接档推荐");
-                if (c.IsLowVoteOutlier) signals.Add("小样本虚高分已贝叶斯校准");
+                var signals = CollectTopCandidateSignals(c);
                 if (signals.Count > 0)
                 {
                     sb.Append($",\"signals\":{JsonString(string.Join(";", signals))}");
                 }
 
-                if (!string.IsNullOrEmpty(tagsStr))
-                {
-                    sb.Append($",\"tags\":{JsonString(tagsStr)}");
-                }
-
-                if (!string.IsNullOrEmpty(ov))
-                {
-                    sb.Append($",\"overview\":{JsonString(ov)}");
-                }
+                if (!string.IsNullOrEmpty(tagsStr)) sb.Append($",\"tags\":{JsonString(tagsStr)}");
+                if (!string.IsNullOrEmpty(ov)) sb.Append($",\"overview\":{JsonString(ov)}");
 
                 sb.Append($"}}{comma}\n");
             }
@@ -240,26 +220,99 @@ namespace Emby.DailyPicks.Engine
             return sb.ToString();
         }
 
+        private static List<string> CollectTopCandidateSignals(CandidateItem c)
+        {
+            var result = new List<string>();
+            if (c.SignalHits != null && c.SignalHits.Count > 0)
+            {
+                foreach (var hit in c.SignalHits
+                             .Where(h => h != null && !string.IsNullOrWhiteSpace(h.Label))
+                             .OrderByDescending(h => Math.Abs(h.Delta))
+                             .Take(3))
+                {
+                    if (!result.Contains(hit.Label))
+                    {
+                        result.Add(hit.Label);
+                    }
+                }
+            }
+
+            // Include legacy boolean signals if populated directly by callers/tests without SignalHits
+            if (result.Count == 0)
+            {
+                if (c.IsFranchiseNext) result.Add($"系列续集追看({c.FranchiseName}第{c.FranchiseOrder}部)");
+                if (!string.IsNullOrEmpty(c.FilmographyGapCreator)) result.Add($"大师/常追影人补完({c.FilmographyGapCreator})");
+                if (c.IsUpgradeRewatch) result.Add(string.IsNullOrEmpty(c.QualityBadge) ? "顶配洗版重温" : $"顶配洗版重温({c.QualityBadge})");
+                else if (c.IsNostalgiaRewatch) result.Add("久违重温红心经典");
+                if (c.IsSeriesCatchup) result.Add(string.IsNullOrEmpty(c.SeriesCatchupNote) ? "高分剧集回血续追" : $"剧集续追({c.SeriesCatchupNote})");
+                if (c.IsTmdbTrending) result.Add("全网TMDB本周热播×库内已有");
+                if (c.IsAntiBubbleWildcard) result.Add(string.IsNullOrEmpty(c.WildcardReason) ? "反茧房拓圈盲盒" : $"反茧房拓圈({c.WildcardReason})");
+                if (c.IsSeasonalMemoryMatch) result.Add("去年同月口味记忆");
+                if (!string.IsNullOrEmpty(c.AnniversaryNote)) result.Add(c.AnniversaryNote);
+                if (!string.IsNullOrEmpty(c.BirthdayPersonNote)) result.Add(c.BirthdayPersonNote);
+                if (c.RecentPeerPlayUsers >= 2) result.Add($"友邻近14天热看({c.RecentPeerPlayUsers}人)");
+                if (c.IsCultGem) result.Add("高红心率小众神作");
+                if (c.IsDustyGem) result.Add("吃灰高分遗珠");
+                if (c.IsPostBingeMatch) result.Add("刚看完接档推荐");
+            }
+
+            if (c.IsLowVoteOutlier && !result.Any(r => r.Contains("小样本")))
+            {
+                result.Add("小样本虚高分已贝叶斯校准");
+            }
+
+            return result.Take(4).ToList();
+        }
+
+        private static string DetectMicroThemeCluster(IReadOnlyList<CandidateItem> candidates)
+        {
+            if (candidates == null || candidates.Count < 6) return string.Empty;
+            var kwToTitles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in candidates)
+            {
+                if (c?.TmdbKeywords == null || c.TmdbKeywords.Count == 0) continue;
+                foreach (var kw in c.TmdbKeywords.Take(6))
+                {
+                    if (string.IsNullOrWhiteSpace(kw) || kw.Length < 3) continue;
+                    var clean = kw.Trim();
+                    if (MicroThemeStopwords.Contains(clean)) continue;
+                    if (!kwToTitles.TryGetValue(clean, out var list))
+                    {
+                        list = new List<string>();
+                        kwToTitles[clean] = list;
+                    }
+
+                    if (!list.Contains(c.Name)) list.Add(c.Name);
+                }
+            }
+
+            var best = kwToTitles
+                .Where(kv => kv.Value.Count >= 3 && kv.Value.Count <= 10)
+                .OrderByDescending(kv => kv.Value.Count)
+                .FirstOrDefault();
+
+            if (string.IsNullOrEmpty(best.Key)) return string.Empty;
+            return $"候选池存在隐藏微主题「{best.Key}」（含 {string.Join("、", best.Value.Take(4))} 等 {best.Value.Count} 部），可在双片联映或导语中借题发挥";
+        }
+
         public static LlmCuratedOutcome ParseAndValidate(
             string rawResponse,
             PickRule rule,
             IReadOnlyList<CandidateItem> recalledCandidates,
             int targetCount)
         {
-            if (string.IsNullOrWhiteSpace(rawResponse) || recalledCandidates == null || recalledCandidates.Count == 0)
+            if (rule == null || string.IsNullOrWhiteSpace(rawResponse) || recalledCandidates == null || recalledCandidates.Count == 0)
             {
                 return null;
             }
 
             var cleaned = CodeFenceRe.Replace(rawResponse.Trim(), string.Empty).Trim();
-            var start = cleaned.IndexOf('{');
-            var end = cleaned.LastIndexOf('}');
-            if (start < 0 || end <= start)
+            var jsonSlice = ExtractBalancedJsonObject(cleaned);
+            if (string.IsNullOrEmpty(jsonSlice))
             {
                 return null;
             }
 
-            var jsonSlice = cleaned.Substring(start, end - start + 1);
             var parsed = MiniJson.Parse(jsonSlice) as Dictionary<string, object>;
             if (parsed == null)
             {
@@ -268,11 +321,18 @@ namespace Emby.DailyPicks.Engine
 
             var theme = GetString(parsed, "theme");
             var editorial = GetString(parsed, "editorial");
-            var byId = recalledCandidates.ToDictionary(c => c.InternalId);
+
+            var byId = new Dictionary<long, CandidateItem>(recalledCandidates.Count);
+            foreach (var c in recalledCandidates)
+            {
+                if (c != null && c.InternalId > 0) byId[c.InternalId] = c;
+            }
 
             var rawPicks = new List<(long Id, string Reason)>();
+            var totalLlmItems = 0;
             if (parsed.TryGetValue("picks", out var picksObj) && picksObj is List<object> pickList)
             {
+                totalLlmItems = pickList.Count;
                 foreach (var entry in pickList)
                 {
                     if (entry is Dictionary<string, object> dict)
@@ -294,11 +354,10 @@ namespace Emby.DailyPicks.Engine
                 return null;
             }
 
-            // Enforce Movie/Series ratio & MaxPerLeadPerson strictly, backfilling from SmartTaste recall if needed
-            var isMixed = string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase);
+            var isMixed = string.Equals((rule.MediaTypes ?? "").Trim(), "Both", StringComparison.OrdinalIgnoreCase);
             var moviePct = Math.Max(0, Math.Min(100, rule.MovieRatioPercent));
             var enforceMediaRatio = isMixed && moviePct > 0 && moviePct < 100;
-            var movieQuota = enforceMediaRatio ? (int)Math.Round(targetCount * (moviePct / 100.0)) : targetCount;
+            var movieQuota = enforceMediaRatio ? (int)Math.Round(targetCount * (moviePct / 100.0), MidpointRounding.AwayFromZero) : targetCount;
             var seriesQuota = enforceMediaRatio ? Math.Max(0, targetCount - movieQuota) : targetCount;
             var maxPerLead = Math.Max(0, rule.MaxPerLeadPerson);
 
@@ -311,38 +370,23 @@ namespace Emby.DailyPicks.Engine
 
             bool TryAdd(CandidateItem item, string reason, bool strictMedia, bool strictLead)
             {
-                if (item == null || selected.Count >= targetCount || usedIds.Contains(item.InternalId))
-                {
-                    return false;
-                }
+                if (item == null || selected.Count >= targetCount || usedIds.Contains(item.InternalId)) return false;
 
                 var isSeries = string.Equals(item.MediaType, "Series", StringComparison.OrdinalIgnoreCase);
                 if (strictMedia && enforceMediaRatio)
                 {
-                    if (isSeries ? pickedSeries >= seriesQuota : pickedMovies >= movieQuota)
-                    {
-                        return false;
-                    }
+                    if (isSeries ? pickedSeries >= seriesQuota : pickedMovies >= movieQuota) return false;
                 }
 
                 if (strictLead && maxPerLead > 0 && !string.IsNullOrWhiteSpace(item.LeadPerson))
                 {
-                    if (leadCounts.TryGetValue(item.LeadPerson, out var cnt) && cnt >= maxPerLead)
-                    {
-                        return false;
-                    }
+                    if (leadCounts.TryGetValue(item.LeadPerson, out var cnt) && cnt >= maxPerLead) return false;
                 }
 
                 selected.Add(item);
                 usedIds.Add(item.InternalId);
-                if (!string.IsNullOrWhiteSpace(reason))
-                {
-                    reasonsById[item.InternalId] = reason.Trim();
-                }
-
-                if (isSeries) pickedSeries++;
-                else pickedMovies++;
-
+                if (!string.IsNullOrWhiteSpace(reason)) reasonsById[item.InternalId] = reason.Trim();
+                if (isSeries) pickedSeries++; else pickedMovies++;
                 if (!string.IsNullOrWhiteSpace(item.LeadPerson))
                 {
                     leadCounts[item.LeadPerson] = leadCounts.TryGetValue(item.LeadPerson, out var c) ? c + 1 : 1;
@@ -352,9 +396,20 @@ namespace Emby.DailyPicks.Engine
             }
 
             // Pass 1: LLM picks respecting media ratio & lead cap
+            var acceptedLlmCount = 0;
             foreach (var (id, reason) in rawPicks)
             {
-                TryAdd(byId[id], reason, strictMedia: true, strictLead: true);
+                if (TryAdd(byId[id], reason, strictMedia: true, strictLead: true))
+                {
+                    acceptedLlmCount++;
+                }
+            }
+
+            // Reject degenerate/mostly-hallucinated LLM responses (< 50% of target OR < 50% valid picks) instead of shipping a mismatched editorial
+            var minRequiredLlm = (int)Math.Ceiling(Math.Min(targetCount, byId.Count) * 0.5);
+            if (acceptedLlmCount < minRequiredLlm || (totalLlmItems >= 2 && (double)acceptedLlmCount / totalLlmItems < 0.5))
+            {
+                return null;
             }
 
             // Pass 2: backfill from SmartTaste recall respecting media ratio & lead cap
@@ -364,13 +419,33 @@ namespace Emby.DailyPicks.Engine
                 TryAdd(cand, string.Empty, strictMedia: true, strictLead: true);
             }
 
-            // Pass 3: relax lead cap / media ratio only if still short
+            // Pass 3a: keep media ratio strict, relax lead cap (retry LLM picks first!)
+            foreach (var (id, reason) in rawPicks)
+            {
+                if (selected.Count >= targetCount) break;
+                TryAdd(byId[id], reason, strictMedia: true, strictLead: false);
+            }
+
             foreach (var cand in recalledCandidates)
             {
                 if (selected.Count >= targetCount) break;
                 TryAdd(cand, string.Empty, strictMedia: true, strictLead: false);
             }
 
+            // Pass 3b: relax media ratio while keeping lead cap
+            foreach (var (id, reason) in rawPicks)
+            {
+                if (selected.Count >= targetCount) break;
+                TryAdd(byId[id], reason, strictMedia: false, strictLead: true);
+            }
+
+            foreach (var cand in recalledCandidates)
+            {
+                if (selected.Count >= targetCount) break;
+                TryAdd(cand, string.Empty, strictMedia: false, strictLead: true);
+            }
+
+            // Pass 3c: relax both only if still short
             foreach (var cand in recalledCandidates)
             {
                 if (selected.Count >= targetCount) break;
@@ -385,6 +460,50 @@ namespace Emby.DailyPicks.Engine
                 Selected = selected,
                 ReasonsById = reasonsById,
             };
+        }
+
+        internal static string ExtractBalancedJsonObject(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            var start = -1;
+            var depth = 0;
+            var inString = false;
+            var escaped = false;
+
+            for (var i = 0; i < text.Length; i++)
+            {
+                var ch = text[i];
+                if (inString)
+                {
+                    if (escaped) escaped = false;
+                    else if (ch == '\\') escaped = true;
+                    else if (ch == '"') inString = false;
+                    continue;
+                }
+
+                if (ch == '"')
+                {
+                    inString = true;
+                }
+                else if (ch == '{')
+                {
+                    if (depth == 0) start = i;
+                    depth++;
+                }
+                else if (ch == '}')
+                {
+                    if (depth > 0)
+                    {
+                        depth--;
+                        if (depth == 0 && start >= 0)
+                        {
+                            return text.Substring(start, i - start + 1);
+                        }
+                    }
+                }
+            }
+
+            return string.Empty;
         }
 
         public static string FormatBoxSetOverview(
@@ -431,15 +550,23 @@ namespace Emby.DailyPicks.Engine
             return sb.ToString().Trim();
         }
 
-        private static string TrimSnippet(string s, int maxLen)
+        internal static string TrimSnippet(string s, int maxLen)
         {
-            if (string.IsNullOrWhiteSpace(s))
+            if (string.IsNullOrWhiteSpace(s) || maxLen <= 0)
             {
                 return string.Empty;
             }
 
             var clean = Regex.Replace(s, @"\s+", " ").Trim();
-            return clean.Length <= maxLen ? clean : clean.Substring(0, maxLen) + "…";
+            if (clean.Length <= maxLen) return clean;
+            var cut = maxLen;
+            // Never split a UTF-16 surrogate pair (e.g. emoji) into an invalid lone high surrogate
+            if (cut > 0 && char.IsHighSurrogate(clean[cut - 1]))
+            {
+                cut--;
+            }
+
+            return cut > 0 ? clean.Substring(0, cut) + "…" : string.Empty;
         }
 
         public static string JsonString(string s)
@@ -447,8 +574,31 @@ namespace Emby.DailyPicks.Engine
             if (s == null) return "null";
             var sb = new StringBuilder(s.Length + 2);
             sb.Append('"');
-            foreach (var ch in s)
+            for (var i = 0; i < s.Length; i++)
             {
+                var ch = s[i];
+                // Replace invalid lone surrogates with U+FFFD so strict JSON APIs never reject with HTTP 400
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                    {
+                        sb.Append(ch);
+                        sb.Append(s[++i]);
+                    }
+                    else
+                    {
+                        sb.Append('\uFFFD');
+                    }
+
+                    continue;
+                }
+
+                if (char.IsLowSurrogate(ch))
+                {
+                    sb.Append('\uFFFD');
+                    continue;
+                }
+
                 switch (ch)
                 {
                     case '"': sb.Append("\\\""); break;
@@ -503,17 +653,23 @@ namespace Emby.DailyPicks.Engine
         }
 
         /// <summary>
-        /// Zero-dependency strict JSON parser for netstandard2.0 (supports objects, arrays, strings with \uXXXX escapes, numbers, booleans, null).
+        /// Hardened zero-dependency JSON parser for netstandard2.0:
+        /// - Max recursion depth guard (64) to prevent StackOverflowException DoS
+        /// - Tolerates trailing commas in objects and arrays (common in LLM output)
+        /// - Strict string/literal/number validation (never consumes past closing braces or infinite-loops)
         /// </summary>
         internal static class MiniJson
         {
+            private const int MaxDepth = 64;
+
             public static object Parse(string json)
             {
                 if (string.IsNullOrWhiteSpace(json)) return null;
                 var idx = 0;
                 try
                 {
-                    return ParseValue(json, ref idx);
+                    var val = ParseValue(json, ref idx, 0);
+                    return val;
                 }
                 catch
                 {
@@ -526,72 +682,95 @@ namespace Emby.DailyPicks.Engine
                 while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
             }
 
-            private static object ParseValue(string s, ref int i)
+            private static object ParseValue(string s, ref int i, int depth)
             {
+                if (depth > MaxDepth) throw new FormatException("JSON nesting depth exceeded.");
                 SkipWs(s, ref i);
-                if (i >= s.Length) return null;
+                if (i >= s.Length) throw new FormatException("Unexpected end of JSON.");
+
                 switch (s[i])
                 {
-                    case '{': return ParseObject(s, ref i);
-                    case '[': return ParseArray(s, ref i);
+                    case '{': return ParseObject(s, ref i, depth + 1);
+                    case '[': return ParseArray(s, ref i, depth + 1);
                     case '"': return ParseString(s, ref i);
-                    case 't': i += 4; return true;
-                    case 'f': i += 5; return false;
-                    case 'n': i += 4; return null;
+                    case 't': return ParseLiteral(s, ref i, "true", true);
+                    case 'f': return ParseLiteral(s, ref i, "false", false);
+                    case 'n': return ParseLiteral(s, ref i, "null", null);
                     default: return ParseNumber(s, ref i);
                 }
             }
 
-            private static Dictionary<string, object> ParseObject(string s, ref int i)
+            private static object ParseLiteral(string s, ref int i, string literal, object result)
+            {
+                if (i + literal.Length <= s.Length && string.CompareOrdinal(s, i, literal, 0, literal.Length) == 0)
+                {
+                    i += literal.Length;
+                    return result;
+                }
+
+                throw new FormatException($"Expected literal '{literal}'.");
+            }
+
+            private static Dictionary<string, object> ParseObject(string s, ref int i, int depth)
             {
                 var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                 i++; // '{'
-                SkipWs(s, ref i);
-                if (i < s.Length && s[i] == '}') { i++; return dict; }
                 while (i < s.Length)
                 {
                     SkipWs(s, ref i);
+                    if (i >= s.Length) throw new FormatException("Unterminated JSON object.");
+                    if (s[i] == '}') { i++; return dict; }
+
                     var key = ParseString(s, ref i);
                     SkipWs(s, ref i);
-                    if (i < s.Length && s[i] == ':') i++;
-                    dict[key] = ParseValue(s, ref i);
+                    if (i >= s.Length || s[i] != ':') throw new FormatException("Expected ':' after object key.");
+                    i++;
+
+                    dict[key] = ParseValue(s, ref i, depth);
                     SkipWs(s, ref i);
-                    if (i < s.Length && s[i] == ',') { i++; continue; }
-                    if (i < s.Length && s[i] == '}') { i++; break; }
-                    break;
+                    if (i >= s.Length) throw new FormatException("Unterminated JSON object.");
+                    if (s[i] == ',') { i++; continue; } // Trailing comma before '}' is handled cleanly at loop top
+                    if (s[i] == '}') { i++; return dict; }
+                    throw new FormatException("Expected ',' or '}' in JSON object.");
                 }
 
-                return dict;
+                throw new FormatException("Unterminated JSON object.");
             }
 
-            private static List<object> ParseArray(string s, ref int i)
+            private static List<object> ParseArray(string s, ref int i, int depth)
             {
                 var list = new List<object>();
                 i++; // '['
-                SkipWs(s, ref i);
-                if (i < s.Length && s[i] == ']') { i++; return list; }
                 while (i < s.Length)
                 {
-                    list.Add(ParseValue(s, ref i));
                     SkipWs(s, ref i);
-                    if (i < s.Length && s[i] == ',') { i++; continue; }
-                    if (i < s.Length && s[i] == ']') { i++; break; }
-                    break;
+                    if (i >= s.Length) throw new FormatException("Unterminated JSON array.");
+                    if (s[i] == ']') { i++; return list; }
+
+                    list.Add(ParseValue(s, ref i, depth));
+                    SkipWs(s, ref i);
+                    if (i >= s.Length) throw new FormatException("Unterminated JSON array.");
+                    if (s[i] == ',') { i++; continue; } // Trailing comma before ']' is handled cleanly at loop top
+                    if (s[i] == ']') { i++; return list; }
+                    throw new FormatException("Expected ',' or ']' in JSON array.");
                 }
 
-                return list;
+                throw new FormatException("Unterminated JSON array.");
             }
 
             private static string ParseString(string s, ref int i)
             {
+                SkipWs(s, ref i);
+                if (i >= s.Length || s[i] != '"') throw new FormatException("Expected '\"' at start of string.");
+                i++;
                 var sb = new StringBuilder();
-                if (i < s.Length && s[i] == '"') i++;
                 while (i < s.Length)
                 {
                     var ch = s[i++];
-                    if (ch == '"') break;
-                    if (ch == '\\' && i < s.Length)
+                    if (ch == '"') return sb.ToString();
+                    if (ch == '\\')
                     {
+                        if (i >= s.Length) throw new FormatException("Unterminated string escape.");
                         var esc = s[i++];
                         switch (esc)
                         {
@@ -604,12 +783,13 @@ namespace Emby.DailyPicks.Engine
                             case 'r': sb.Append('\r'); break;
                             case 't': sb.Append('\t'); break;
                             case 'u':
-                                if (i + 4 <= s.Length && int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var code))
+                                if (i + 4 > s.Length || !int.TryParse(s.Substring(i, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code))
                                 {
-                                    sb.Append((char)code);
-                                    i += 4;
+                                    throw new FormatException("Invalid unicode escape.");
                                 }
 
+                                sb.Append((char)code);
+                                i += 4;
                                 break;
                             default: sb.Append(esc); break;
                         }
@@ -620,7 +800,7 @@ namespace Emby.DailyPicks.Engine
                     }
                 }
 
-                return sb.ToString();
+                throw new FormatException("Unterminated JSON string.");
             }
 
             private static object ParseNumber(string s, ref int i)
@@ -631,10 +811,11 @@ namespace Emby.DailyPicks.Engine
                     i++;
                 }
 
+                if (i == start) throw new FormatException("Expected JSON number.");
                 var token = s.Substring(start, i - start);
                 if (long.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l)) return l;
-                if (double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)) return d;
-                return 0L;
+                if (double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) && !double.IsNaN(d) && !double.IsInfinity(d)) return d;
+                throw new FormatException($"Invalid JSON number: {token}");
             }
         }
     }

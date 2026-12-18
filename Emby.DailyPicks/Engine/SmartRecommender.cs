@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Emby.DailyPicks.Configuration;
+using Emby.DailyPicks.Services;
 
 namespace Emby.DailyPicks.Engine
 {
@@ -18,16 +19,108 @@ namespace Emby.DailyPicks.Engine
     }
 
     /// <summary>
-    /// v5.0 24-Dimension Local Recommendation Pipeline for Emby:
-    /// 1) Sparse TF-IDF vectors (genres, cast/directors, studios, tags, cultural region, decade)
-    /// 2) Time-decayed implicit positive Taste Profile + Abandoned negative feedback + Post-Binge 14d Bridge + Prior-Year Seasonal Memory
-    /// 3) Multi-user Item-Item Collaborative Filtering + Server Buzz (14d peer trending) + Cult Ratio + Filmography Gap
-    /// 4) Franchise Continuity &amp; Spoiler Guard + Series Catch-up + Upgrade/Remaster &amp; Nostalgia Rewatch
-    /// 5) Calendar/Chinese Lunar holiday + Festival/Awards Season + Weather Mood + TMDB Trending + Weekend pacing + Anniversaries + Cast Birthdays + AV Spec
-    /// 6) Explore-Exploit 3-channel mix (with Dusty Gems &amp; Anti-Bubble Wildcard slots) + MMR Diversity Reranking + Movie/Series Ratio
+    /// v6.0 Four-Family Soft-Saturated Recommendation Engine for Emby:
+    /// - Family 1 (Affinity): P5-P95 normalized TF-IDF Taste, de-biased multi-user Item-Item CF,
+    ///   optional /v1/embeddings &amp; CuratorPrompt semantic similarity, Taste Twin, Couple/Family Golden Overlap,
+    ///   and Bayesian-shrunk n/(n+3) abandoned negative feedback.
+    /// - Family 2 (Continuity, soft-capped [-0.55, +0.28]): FranchiseOrder continuity &amp; spoiler guard,
+    ///   Series Finale Push (75%-95%), Series Catch-up, Completionist Milestone, Filmography Gap,
+    ///   Post-Binge Bridge, Prior-Year Seasonal Memory, Upgrade/Nostalgia Rewatch, External Watchlist Ready.
+    /// - Family 3 (Context, soft-capped [-0.08, +0.22]): Theatrical Now-Playing/Upcoming Prequel Link,
+    ///   TMDB Trending, Open-Meteo Weather, Gregorian+Chinese Lunar Holidays, Festival Season, Prestige Awards,
+    ///   Anniversaries, Cast Birthdays, Personal Watch-Time Fingerprint, Completed Miniseries, Server Buzz,
+    ///   Chinese Subtitle Readiness.
+    /// - Family 4 (Discovery Slots): Anti-Bubble Wildcard, Binge-Fatigue Palette Cleanser, Weekday <=95m Budget,
+    ///   Bridge Film (>=2 favorite creators), Critic/Audience Divergence, IMDb Certified Hidden Gem, Dusty/Cult Gems.
+    /// - O(N*K*d) Incremental MMR Diversity Reranking + LibraryArchetype adaptation + exact Movie/Series ratio.
     /// </summary>
     public static class SmartRecommender
     {
+        private static readonly HashSet<string> DarkHeavyGenres = new HashSet<string>(
+            new[] { "恐怖", "惊悚", "犯罪", "战争", "悬疑", "灾难", "Horror", "Thriller", "Crime", "War", "Mystery" },
+            StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> LightUpbeatGenres = new HashSet<string>(
+            new[] { "喜剧", "动画", "音乐", "家庭", "爱情", "Comedy", "Animation", "Music", "Family", "Romance" },
+            StringComparer.OrdinalIgnoreCase);
+
+        public static TfIdfCorpus BuildSharedCorpus(IEnumerable<CandidateItem> items, bool includeRegion)
+        {
+            var byId = new Dictionary<long, CandidateItem>();
+            if (items != null)
+            {
+                foreach (var it in items)
+                {
+                    if (it != null && it.InternalId > 0) byId[it.InternalId] = it;
+                }
+            }
+
+            return new TfIdfCorpus
+            {
+                Vectors = BuildTfIdfVectors(byId, includeRegion),
+            };
+        }
+
+        public static string ResolveArchetype(PickRule rule, IReadOnlyList<CandidateItem> pool)
+        {
+            var explicitType = (rule?.LibraryArchetype ?? "Auto").Trim();
+            if (!string.IsNullOrEmpty(explicitType) && !string.Equals(explicitType, "Auto", StringComparison.OrdinalIgnoreCase))
+            {
+                return explicitType;
+            }
+
+            if (pool == null || pool.Count == 0) return "Cinema";
+
+            var step = Math.Max(1, pool.Count / 250);
+            var sampled = 0;
+            var codeCount = 0;
+            var animeCount = 0;
+            var docCount = 0;
+            var highSpecCount = 0;
+
+            for (var i = 0; i < pool.Count && sampled < 250; i += step)
+            {
+                var c = pool[i];
+                if (c == null) continue;
+                sampled++;
+                if ((!string.IsNullOrEmpty(c.DedupKey) &&
+                     (c.DedupKey.IndexOf(":CODE:", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                      c.DedupKey.IndexOf(":MetaTube:", StringComparison.OrdinalIgnoreCase) >= 0)) ||
+                    (c.Tags != null && c.Tags.Any(t => !string.IsNullOrWhiteSpace(t) &&
+                        (t.IndexOf("LTX", StringComparison.OrdinalIgnoreCase) >= 0 || t.Contains("无码")))))
+                {
+                    codeCount++;
+                }
+
+                if (c.Genres != null)
+                {
+                    if (c.Genres.Any(g => !string.IsNullOrWhiteSpace(g) &&
+                        (g.IndexOf("动画", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         g.IndexOf("Animation", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         g.IndexOf("Anime", StringComparison.OrdinalIgnoreCase) >= 0)))
+                    {
+                        animeCount++;
+                    }
+
+                    if (c.Genres.Any(g => !string.IsNullOrWhiteSpace(g) &&
+                        (g.IndexOf("纪录", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         g.IndexOf("Documentary", StringComparison.OrdinalIgnoreCase) >= 0)))
+                    {
+                        docCount++;
+                    }
+                }
+
+                if (c.QualitySpecScore >= 0.65) highSpecCount++;
+            }
+
+            if (sampled == 0) return "Cinema";
+            if ((double)codeCount / sampled >= 0.25) return "AdultCollector";
+            if ((double)animeCount / sampled >= 0.45) return "Anime";
+            if ((double)docCount / sampled >= 0.45) return "Documentary";
+            if ((double)highSpecCount / sampled >= 0.60) return "4KShowcase";
+            return "Cinema";
+        }
+
         public static List<CandidateItem> SelectSmartTaste(
             PickRule rule,
             IReadOnlyList<CandidateItem> activePool,
@@ -36,45 +129,92 @@ namespace Emby.DailyPicks.Engine
             HashSet<string> boostTags,
             int targetCount,
             int maxPerLead,
-            DateTime todayUtc,
+            DateTime nowUtc,
             Random rng,
-            ExternalContextInfo externalContext = null)
+            ExternalContextInfo externalContext = null,
+            DateTime? todayLocalOverride = null,
+            TfIdfCorpus sharedCorpus = null)
         {
-            if (activePool == null || activePool.Count == 0)
+            if (activePool == null || activePool.Count == 0 || targetCount <= 0)
             {
                 return new List<CandidateItem>();
             }
 
             var rich = rule.EnableRichDimensions;
-            var todayLocal = todayUtc.ToLocalTime();
+            var todayLocal = (todayLocalOverride ?? nowUtc.ToLocalTime()).Date;
+            var archetype = ResolveArchetype(rule, activePool);
+            var isAdult = string.Equals(archetype, "AdultCollector", StringComparison.OrdinalIgnoreCase);
+            var is4KShowcase = string.Equals(archetype, "4KShowcase", StringComparison.OrdinalIgnoreCase);
             var cal = rich ? CalendarContext.Build(todayLocal) : null;
 
-            // 1. Build unified item dictionary for IDF + feature vectors (eligible pool + interacted history items)
+            // Clone activePool items so scoring NEVER mutates caller's shared CandidateItem instances!
+            var workingPool = new List<CandidateItem>(activePool.Count);
+            var activePoolIds = new HashSet<long>();
+            foreach (var src in activePool)
+            {
+                if (src == null || src.InternalId <= 0) continue;
+                workingPool.Add(src.ShallowCloneForScoring());
+                activePoolIds.Add(src.InternalId);
+            }
+
+            if (workingPool.Count == 0) return new List<CandidateItem>();
+
+            // 1. Build or reuse unified item dictionary & TF-IDF vectors
             var allItemsById = new Dictionary<long, CandidateItem>();
             if (profileContextItems != null)
             {
                 foreach (var it in profileContextItems)
                 {
-                    if (it != null && it.InternalId > 0)
-                    {
-                        allItemsById[it.InternalId] = it;
-                    }
+                    if (it != null && it.InternalId > 0) allItemsById[it.InternalId] = it;
                 }
             }
 
-            foreach (var it in activePool)
+            foreach (var it in workingPool)
             {
-                if (it != null && it.InternalId > 0)
-                {
-                    allItemsById[it.InternalId] = it;
-                }
+                allItemsById[it.InternalId] = it;
             }
 
-            var vectors = BuildTfIdfVectors(allItemsById, includeRegion: rich);
+            Dictionary<long, Dictionary<string, double>> vectors;
+            if (sharedCorpus?.Vectors != null && allItemsById.Keys.All(id => sharedCorpus.Vectors.ContainsKey(id)))
+            {
+                vectors = sharedCorpus.Vectors;
+            }
+            else
+            {
+                vectors = BuildTfIdfVectors(allItemsById, includeRegion: rich && !isAdult);
+            }
 
-            // 2. Partition positive vs abandoned interactions
+            // 2. Normalize user IDs & partition interactions
+            var targetSingleUid = NormalizeUserId(rule.ProfileUserId);
+            var coupleUids = SelectionEngine.ParseCsvSet(rule.CoupleUserIds)
+                .Select(NormalizeUserId)
+                .Where(u => !string.IsNullOrEmpty(u))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var isCoupleMode = coupleUids.Count >= 2;
+            var isSingleUser = !isCoupleMode && !string.IsNullOrEmpty(targetSingleUid);
+            var targetUids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (isCoupleMode)
+            {
+                foreach (var cu in coupleUids) targetUids.Add(cu);
+            }
+            else if (isSingleUser)
+            {
+                targetUids.Add(targetSingleUid);
+            }
+
             var allInteractions = (interactions ?? Array.Empty<UserInteraction>())
                 .Where(x => x != null && x.ItemInternalId > 0 && !string.IsNullOrWhiteSpace(x.UserId))
+                .Select(x => new UserInteraction
+                {
+                    UserId = NormalizeUserId(x.UserId),
+                    ItemInternalId = x.ItemInternalId,
+                    IsFavorite = x.IsFavorite,
+                    Played = x.Played,
+                    PlayCount = x.PlayCount,
+                    IsAbandoned = x.IsAbandoned,
+                    LastPlayedDateUtc = x.LastPlayedDateUtc,
+                })
                 .ToList();
 
             var positiveInteractions = allInteractions
@@ -85,57 +225,113 @@ namespace Emby.DailyPicks.Engine
                 ? allInteractions.Where(x => x.IsAbandoned && !x.IsFavorite && !x.Played).ToList()
                 : new List<UserInteraction>();
 
-            var profileVec = BuildUserTasteProfile(positiveInteractions, vectors, rule.ProfileUserId, todayUtc);
-            var hasTasteProfile = profileVec.Count > 0;
-
-            var negProfileVec = rich
-                ? BuildNegativeProfile(abandonedInteractions, vectors, rule.ProfileUserId)
-                : EmptyVec;
-            var hasNegProfile = negProfileVec.Count > 0;
-
-            var recentFinishedVec = rich
-                ? BuildRecentFinishedProfile(positiveInteractions, vectors, rule.ProfileUserId, todayUtc)
-                : EmptyVec;
-            var hasRecentFinished = recentFinishedVec.Count > 0;
-
-            // v5.0 Dim 6: Seasonal Personal Memory (same calendar month ±20d in prior years)
-            var seasonalMemoryVec = rich
-                ? BuildSeasonalMemoryProfile(positiveInteractions, vectors, rule.ProfileUserId, todayUtc)
-                : EmptyVec;
-            var hasSeasonalMemory = seasonalMemoryVec.Count > 0;
-
-            // v5.0 Dim 1 & 2 & 5: Target user's played items, Filmography Gap creators, and Anti-Bubble unseen taxonomy
-            var targetSingleUid = (rule.ProfileUserId ?? string.Empty).Trim();
-            var targetInteractions = !string.IsNullOrEmpty(targetSingleUid)
-                ? positiveInteractions.Where(x => string.Equals(x.UserId, targetSingleUid, StringComparison.OrdinalIgnoreCase)).ToList()
+            var targetInteractions = targetUids.Count > 0
+                ? positiveInteractions.Where(x => targetUids.Contains(x.UserId)).ToList()
                 : positiveInteractions;
 
             var targetPlayedIds = new HashSet<long>(
                 targetInteractions.Where(x => x.Played || x.PlayCount > 0).Select(x => x.ItemInternalId));
 
+            // In Couple Mode, exclude items already played by ANY member BEFORE CF & P5-P95/quantile stats!
+            if (isCoupleMode && targetPlayedIds.Count > 0)
+            {
+                workingPool = workingPool
+                    .Where(it => !targetPlayedIds.Contains(it.InternalId) || it.IsNostalgiaRewatch || it.IsUpgradeRewatch)
+                    .ToList();
+                if (workingPool.Count == 0) return new List<CandidateItem>();
+                activePoolIds = new HashSet<long>(workingPool.Select(it => it.InternalId));
+            }
+
+            // 3. Profiles (Taste, Couple Overlap, Negative with Bayesian shrinkage, Post-Binge, Seasonal Memory, Embeddings)
+            var profileVec = BuildUserTasteProfile(positiveInteractions, vectors, isCoupleMode ? string.Empty : targetSingleUid, nowUtc);
+            var hasTasteProfile = profileVec.Count > 0;
+
+            var coupleProfiles = new List<Dictionary<string, double>>();
+            if (isCoupleMode)
+            {
+                foreach (var cuid in coupleUids)
+                {
+                    var cv = BuildUserTasteProfile(positiveInteractions, vectors, cuid, nowUtc);
+                    if (cv.Count > 0) coupleProfiles.Add(cv);
+                }
+
+                if (coupleProfiles.Count == 1)
+                {
+                    profileVec = coupleProfiles[0];
+                    hasTasteProfile = true;
+                }
+            }
+
+            var (negProfileVec, negSampleCount) = rich
+                ? BuildNegativeProfile(abandonedInteractions, vectors, isCoupleMode ? null : targetSingleUid, coupleUids)
+                : (EmptyVec, 0);
+            var negShrinkFactor = negSampleCount > 0 ? (0.65 + 0.35 * (negSampleCount / (negSampleCount + 2.0))) : 0.0;
+
+            var recentFinishedVec = rich
+                ? BuildRecentFinishedProfile(positiveInteractions, vectors, targetUids, nowUtc)
+                : EmptyVec;
+            var hasRecentFinished = recentFinishedVec.Count > 0;
+
+            var seasonalMemoryVec = rich
+                ? BuildSeasonalMemoryProfile(positiveInteractions, vectors, targetUids, todayLocal)
+                : EmptyVec;
+            var hasSeasonalMemory = seasonalMemoryVec.Count > 0;
+
+            // Optional embedding taste centroid from user's positive items
+            float[] embeddingTasteCentroid = null;
+            if (externalContext?.ItemEmbeddings != null && externalContext.ItemEmbeddings.Count > 0 && targetInteractions.Count > 0)
+            {
+                embeddingTasteCentroid = BuildEmbeddingCentroid(targetInteractions, externalContext.ItemEmbeddings, nowUtc, normalizePerUser: !isSingleUser);
+            }
+
+            // 4. Multi-user CF (de-biased: excludes self/couple co-occurrence & normalizes strictly over activePool!)
+            var cfScores = ComputeCollaborativeScores(positiveInteractions, targetUids, activePoolIds, nowUtc);
+            var hasCf = cfScores.Count > 0;
+
+            // Taste Twin (User-User cosine peer discovery in single-user mode)
+            var tasteTwinItems = (rich && isSingleUser)
+                ? ComputeTasteTwinRecommendations(positiveInteractions, targetSingleUid)
+                : new Dictionary<long, string>();
+
+            // 5. Contextual structures (Franchise, Filmography/Completionist, Bridge creators, Binge-Fatigue, Personal Runtime Fingerprint, Taxonomy)
             var franchiseNextIds = new HashSet<long>();
             var franchiseSpoilerIds = new HashSet<long>();
             var filmographyGapCreators = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var completionistMilestones = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var favoriteCreators = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var seenGenres = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var seenRegions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var seenDecades = new HashSet<int>();
+            var needPaletteCleanser = false;
+            int? personalPreferredRuntime = null;
 
             if (rich)
             {
-                ComputeFranchiseContinuity(allItemsById.Values, targetPlayedIds, !string.IsNullOrEmpty(targetSingleUid), franchiseNextIds, franchiseSpoilerIds);
-                ComputeFilmographyGapCreators(targetInteractions, allItemsById, !string.IsNullOrEmpty(targetSingleUid), filmographyGapCreators);
+                if (!isAdult)
+                {
+                    var franchisePlayed = targetPlayedIds;
+                    if (isCoupleMode)
+                    {
+                        // In Couple Mode, only advance franchise continuity when ALL couple members have finished the previous part
+                        franchisePlayed = ComputeCoupleIntersectionPlayedIds(targetInteractions, coupleUids);
+                    }
+
+                    ComputeFranchiseContinuity(allItemsById.Values, franchisePlayed, isSingleUser || isCoupleMode, franchiseNextIds, franchiseSpoilerIds);
+                }
+
+                ComputeCreatorAffinityAndMilestones(
+                    targetInteractions, allItemsById, isSingleUser,
+                    filmographyGapCreators, completionistMilestones, favoriteCreators);
                 CollectSeenTaxonomy(targetInteractions, allItemsById, seenGenres, seenRegions, seenDecades);
+                needPaletteCleanser = DetectBingeFatigue(targetInteractions, allItemsById, nowUtc);
+                personalPreferredRuntime = ComputePersonalTimeRuntimePreference(targetInteractions, allItemsById, cal?.PreferLongRuntime ?? false);
             }
 
-            // 3. Multi-user Item-Item Collaborative Filtering
-            var cfScores = ComputeCollaborativeScores(positiveInteractions, rule.ProfileUserId, todayUtc);
-            var hasCf = cfScores.Count > 0;
-
-            // 4. Global & peer social stats (plays, favorites, recent 14d peer buzz)
+            // 6. Global & peer social stats (strictly computed fresh from interactions — zero stale bleed!)
             var globalPlayUsers = new Dictionary<long, HashSet<string>>();
             var globalFavUsers = new Dictionary<long, HashSet<string>>();
             var recentPeerUsers = new Dictionary<long, HashSet<string>>();
-            var buzzCutoff = todayUtc.AddDays(-14);
+            var buzzCutoff = nowUtc.AddDays(-14);
 
             foreach (var x in positiveInteractions)
             {
@@ -161,10 +357,9 @@ namespace Emby.DailyPicks.Engine
                     fs.Add(x.UserId);
                 }
 
-                if (rich && x.LastPlayedDateUtc.HasValue && x.LastPlayedDateUtc.Value >= buzzCutoff)
+                if (rich && x.LastPlayedDateUtc.HasValue && x.LastPlayedDateUtc.Value >= buzzCutoff && x.LastPlayedDateUtc.Value <= nowUtc.AddDays(1))
                 {
-                    if (string.IsNullOrEmpty(targetSingleUid) ||
-                        !string.Equals(x.UserId, targetSingleUid, StringComparison.OrdinalIgnoreCase))
+                    if (targetUids.Count == 0 || !targetUids.Contains(x.UserId))
                     {
                         if (!recentPeerUsers.TryGetValue(x.ItemInternalId, out var rs))
                         {
@@ -177,194 +372,454 @@ namespace Emby.DailyPicks.Engine
                 }
             }
 
-            // 5. Score every candidate in activePool across all dimensions
-            // Pre-compute Bayesian effective rating (vote-count shrinkage + uncorroborated extreme-score guard)
-            var rawRatingValues = activePool.Where(c => c.CommunityRating.HasValue).Select(c => c.CommunityRating.Value).ToList();
+            // 7. Pre-compute Bayesian effective ratings & robust P5-P95 affinity scale
+            var hasInteractions = allInteractions.Count > 0;
+            var rawRatingValues = workingPool.Where(c => c.CommunityRating.HasValue).Select(c => c.CommunityRating.Value).ToList();
             var meanRating = rawRatingValues.Count > 0 ? rawRatingValues.Average() : 7.5;
 
-            var effRatingsById = new Dictionary<long, double>(activePool.Count);
-            var effRatingList = new List<double>(activePool.Count);
-            foreach (var it in activePool)
+            var effRatings = new double[workingPool.Count];
+            var rawTasteArr = new double[workingPool.Count];
+            for (var i = 0; i < workingPool.Count; i++)
             {
-                var playsPre = Math.Max(it.GlobalPlayUsers, globalPlayUsers.TryGetValue(it.InternalId, out var psp) ? psp.Count : 0);
-                var favsPre = Math.Max(it.GlobalFavoriteUsers, globalFavUsers.TryGetValue(it.InternalId, out var fsp) ? fsp.Count : 0);
-                it.GlobalPlayUsers = playsPre;
-                it.GlobalFavoriteUsers = favsPre;
+                var it = workingPool[i];
+                if (hasInteractions)
+                {
+                    it.GlobalPlayUsers = globalPlayUsers.TryGetValue(it.InternalId, out var psp) ? psp.Count : it.GlobalPlayUsers;
+                    it.GlobalFavoriteUsers = globalFavUsers.TryGetValue(it.InternalId, out var fsp) ? fsp.Count : 0;
+                    it.RecentPeerPlayUsers = recentPeerUsers.TryGetValue(it.InternalId, out var rsp) ? rsp.Count : 0;
+                }
 
                 var eff = ComputeBayesianRating(it, meanRating, out var isLowVoteOutlier);
                 it.EffectiveRating = eff;
                 it.IsLowVoteOutlier = isLowVoteOutlier;
-                effRatingsById[it.InternalId] = eff;
-                effRatingList.Add(eff);
+                effRatings[i] = eff;
+
+                vectors.TryGetValue(it.InternalId, out var vec);
+                if (isCoupleMode && coupleProfiles.Count >= 2 && vec != null)
+                {
+                    // Nash social welfare: geometric mean across all couple/family members
+                    var prod = 1.0;
+                    foreach (var cp in coupleProfiles)
+                    {
+                        prod *= Math.Max(0.01, Dot(vec, cp));
+                    }
+
+                    rawTasteArr[i] = Math.Pow(prod, 1.0 / coupleProfiles.Count);
+                }
+                else
+                {
+                    rawTasteArr[i] = (hasTasteProfile && vec != null) ? Dot(vec, profileVec) : 0.0;
+                }
             }
 
-            effRatingList.Sort();
-            var minR = effRatingList.Count > 0 ? effRatingList[0] : 5.0;
-            var maxR = effRatingList.Count > 0 ? Math.Max(effRatingList[effRatingList.Count - 1], minR + 0.5) : 10.0;
-            var topFivePctRating = effRatingList.Count >= 10
-                ? Math.Max(8.0, effRatingList[Math.Min(effRatingList.Count - 1, (int)(effRatingList.Count * 0.92))])
-                : (effRatingList.Count > 0 ? Math.Max(8.0, effRatingList[effRatingList.Count - 1] - 0.1) : 8.5);
-            var dustyCutoff = todayUtc.AddDays(-180);
+            var sortedEff = effRatings.OrderBy(v => v).ToList();
+            var minR = sortedEff.Count > 0 ? sortedEff[0] : 5.0;
+            var maxR = sortedEff.Count > 0 ? Math.Max(sortedEff[sortedEff.Count - 1], minR + 0.5) : 10.0;
+            var topFivePctRating = sortedEff.Count >= 10
+                ? Math.Max(8.0, sortedEff[Math.Min(sortedEff.Count - 1, (int)(sortedEff.Count * 0.92))])
+                : (sortedEff.Count > 0 ? Math.Max(8.0, sortedEff[sortedEff.Count - 1] - 0.1) : 8.5);
+
+            // P5-P95 robust normalization for rawTaste so taste & MMR stay well-calibrated across all library sizes
+            var (tasteP5, tasteP95) = ComputeQuantiles(rawTasteArr, 0.05, 0.95);
+            var tasteSpan = Math.Max(0.12, tasteP95 - tasteP5);
+
+            var dustyCutoff = nowUtc.AddDays(-180);
             var weather = externalContext?.Weather;
             var tmdbTrending = externalContext?.TmdbTrendingKeys;
+            var theatrical = externalContext?.Theatrical;
+            var watchlist = externalContext?.Watchlist;
             var hasHistoryForWildcard = seenGenres.Count >= 2;
 
-            var scored = new List<ScoredCandidate>(activePool.Count);
-            foreach (var item in activePool)
+            // 8. Score every candidate across the 4 Orthogonal Signal Families
+            var scored = new List<ScoredCandidate>(workingPool.Count);
+            for (var i = 0; i < workingPool.Count; i++)
             {
+                var item = workingPool[i];
                 vectors.TryGetValue(item.InternalId, out var vec);
-                var taste = (hasTasteProfile && vec != null) ? Dot(vec, profileVec) : 0.0;
-                var negSim = (hasNegProfile && vec != null) ? Dot(vec, negProfileVec) : 0.0;
+                var rawTaste = rawTasteArr[i];
+                var normTaste = (hasTasteProfile || coupleProfiles.Count >= 2)
+                    ? Clamp01((rawTaste - tasteP5) / tasteSpan)
+                    : 0.0;
+
+                var negSim = (negShrinkFactor > 0 && vec != null) ? Dot(vec, negProfileVec) : 0.0;
                 var postBingeSim = (hasRecentFinished && vec != null) ? Dot(vec, recentFinishedVec) : 0.0;
                 var seasonalSim = (hasSeasonalMemory && vec != null) ? Dot(vec, seasonalMemoryVec) : 0.0;
                 var cf = cfScores.TryGetValue(item.InternalId, out var cfs) ? cfs : 0.0;
 
+                // Optional /v1/embeddings semantic similarity (plot vibe + CuratorPrompt full-library recall!)
+                var peerSemanticBonus = 0.0;
+                var promptSemanticBonus = 0.0;
+                if (externalContext?.ItemEmbeddings != null &&
+                    externalContext.ItemEmbeddings.TryGetValue(item.InternalId, out var embVec) &&
+                    embVec != null)
+                {
+                    if (embeddingTasteCentroid != null)
+                    {
+                        var semTaste = Math.Max(0.0, EmbeddingStore.CosineDot(embVec, embeddingTasteCentroid));
+                        peerSemanticBonus += semTaste * 0.14;
+                    }
+
+                    if (externalContext.CuratorPromptEmbedding != null)
+                    {
+                        var promptSim = Math.Max(0.0, EmbeddingStore.CosineDot(embVec, externalContext.CuratorPromptEmbedding));
+                        if (promptSim >= 0.32)
+                        {
+                            var pb = Math.Min(0.22, (promptSim - 0.25) * 0.45);
+                            promptSemanticBonus = pb;
+                            item.SignalHits.Add(new SignalHit { Code = "prompt_semantic", Family = SignalFamily.Affinity, Delta = pb, Label = "高度契合策展主题语义" });
+                        }
+                    }
+                }
+
+                // Taste Twin boost (capped separately from CuratorPrompt semantic recall!)
+                if (tasteTwinItems.TryGetValue(item.InternalId, out var twinNote))
+                {
+                    peerSemanticBonus += 0.16;
+                    item.SignalHits.Add(new SignalHit { Code = "taste_twin", Family = SignalFamily.Affinity, Delta = 0.16, Label = twinNote });
+                }
+
                 var plays = item.GlobalPlayUsers;
                 var favs = item.GlobalFavoriteUsers;
-                var peerBuzz = Math.Max(item.RecentPeerPlayUsers, recentPeerUsers.TryGetValue(item.InternalId, out var rset) ? rset.Count : 0);
-                item.RecentPeerPlayUsers = peerBuzz;
-
-                // Quality score [0, 1]: Bayesian vote-weighted rating + boost tags + AV quality spec
-                var effRating = effRatingsById[item.InternalId];
+                var peerBuzz = item.RecentPeerPlayUsers;
+                var effRating = effRatings[i];
                 var normRating = Clamp01((effRating - minR) / (maxR - minR));
+
                 var boostBonus = 0.0;
                 if (boostTags != null && boostTags.Count > 0 && item.Tags != null)
                 {
-                    var hits = item.Tags.Count(t => boostTags.Contains(t));
-                    if (hits > 0)
-                    {
-                        boostBonus = Math.Min(0.22 + (hits - 1) * 0.06, 0.32);
-                    }
+                    var hits = item.Tags.Count(t => !string.IsNullOrWhiteSpace(t) && boostTags.Contains(t.Trim()));
+                    if (hits > 0) boostBonus = Math.Min(0.22 + (hits - 1) * 0.06, 0.32);
                 }
 
-                var avSpecBonus = rich ? Math.Min(0.08, Math.Max(0.0, item.QualitySpecScore) * 0.08) : 0.0;
-                var quality = Clamp01(normRating * 0.82 + boostBonus + avSpecBonus + (item.OverviewLength >= 30 ? 0.04 : 0.0));
+                var avWeight = is4KShowcase ? 0.18 : 0.09;
+                var avSpecBonus = rich ? Math.Min(avWeight, Math.Max(0.0, item.QualitySpecScore) * avWeight) : 0.0;
+                var quality = Clamp01(normRating * 0.80 + boostBonus + avSpecBonus + (item.OverviewLength >= 30 ? 0.04 : 0.0));
 
-                // Freshness score [0, 1]: 60-day half-life on DateCreatedUtc
                 var freshness = 0.25;
                 if (item.DateCreatedUtc.HasValue)
                 {
-                    var ageDays = Math.Max(0.0, (todayUtc - item.DateCreatedUtc.Value).TotalDays);
+                    var ageDays = Math.Max(0.0, (nowUtc - item.DateCreatedUtc.Value).TotalDays);
                     freshness = Math.Exp(-ageDays * Math.Log(2.0) / 60.0);
                 }
 
-                // Rich contextual bonuses (Dimensions 1-14)
-                var contextBonus = 0.0;
-                var exploreBonus = 0.0;
+                // Orthogonal signal accumulators
+                double contPos = 0.0, contNeg = 0.0;
+                double ctxPos = 0.0, ctxNeg = 0.0;
+                double discBonus = 0.0;
+                var isPaletteCleanser = false;
+                var isRuntimeBudget = false;
+                var isDivergenceSlot = false;
 
                 if (rich)
                 {
-                    // Dim 1 & 3: Holiday & Season mood match
-                    if (cal != null && cal.SeasonalMoodKeywords.Count > 0)
-                    {
-                        var genreMatch = item.Genres != null && item.Genres.Any(g => cal.SeasonalMoodKeywords.Contains(g));
-                        var tagMatch = item.Tags != null && item.Tags.Any(t => cal.SeasonalMoodKeywords.Contains(t));
-                        if (genreMatch || tagMatch)
-                        {
-                            contextBonus += !string.IsNullOrEmpty(cal.HolidayLabel) ? 0.11 : 0.05;
-                        }
-                    }
-
-                    // Dim 2: Weekday vs Weekend/Holiday runtime pacing
-                    if (cal != null && item.RuntimeMinutes.HasValue && item.RuntimeMinutes.Value > 0)
-                    {
-                        var rt = item.RuntimeMinutes.Value;
-                        if (cal.PreferLongRuntime && (rt >= 135 || string.Equals(item.MediaType, "Series", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            contextBonus += 0.05;
-                        }
-                        else if (!cal.PreferLongRuntime && rt >= 75 && rt <= 125)
-                        {
-                            contextBonus += 0.05;
-                        }
-                    }
-
-                    // Dim 4: Release anniversary easter egg
-                    if (string.IsNullOrEmpty(item.AnniversaryNote))
-                    {
-                        item.AnniversaryNote = CalendarContext.ComputeAnniversaryNote(item.PremiereDateUtc, item.ProductionYear, todayLocal);
-                    }
-
-                    if (!string.IsNullOrEmpty(item.AnniversaryNote))
-                    {
-                        contextBonus += 0.08;
-                        exploreBonus += 0.08;
-                    }
-
-                    // Dim 5: Cast/Director birthday easter egg
-                    if (!string.IsNullOrEmpty(item.BirthdayPersonNote))
-                    {
-                        contextBonus += 0.14;
-                    }
-
-                    // Dim 6: Post-Binge Bridge (similar to recently finished works in last 14 days)
-                    if (postBingeSim >= 0.25)
-                    {
-                        item.IsPostBingeMatch = true;
-                        contextBonus += Math.Min(0.20, postBingeSim * 0.35);
-                    }
-
-                    // Dim 9: Dusty Gems (in library >= 180d, 0 plays, high quality)
-                    if (plays == 0 && item.DateCreatedUtc.HasValue && item.DateCreatedUtc.Value <= dustyCutoff && normRating >= 0.55)
-                    {
-                        item.IsDustyGem = true;
-                        exploreBonus += 0.18;
-                    }
-
-                    // Dim 10: Server Buzz (2+ peers watched/favorited in last 14 days)
-                    if (peerBuzz >= 2)
-                    {
-                        contextBonus += Math.Min(0.18, 0.09 + (peerBuzz - 2) * 0.03);
-                    }
-
-                    // Dim 11: Cult Classics (small audience 1..5 plays, >=60% favorite rate)
-                    if (plays >= 1 && plays <= 5 && favs >= 1 && ((double)favs / plays) >= 0.6)
-                    {
-                        item.IsCultGem = true;
-                        contextBonus += 0.10;
-                        exploreBonus += 0.14;
-                    }
-
-                    // Dim 8: Nostalgia Rewatch & v5.0 Upgrade/Remaster Rewatch (both share strict maxRewatchSlots cap)
-                    if (item.IsUpgradeRewatch)
-                    {
-                        contextBonus += 0.20;
-                    }
-                    else if (item.IsNostalgiaRewatch)
-                    {
-                        contextBonus += 0.14;
-                    }
-
-                    // v5.0 Dim 1: Franchise Continuity (boost next unwatched sequel; guard spoilers on later parts if earlier unseen)
+                    // --- FAMILY 2: CONTINUITY (soft-capped [-0.55, +0.28]) ---
                     if (franchiseNextIds.Contains(item.InternalId))
                     {
                         item.IsFranchiseNext = true;
-                        contextBonus += 0.28;
+                        contPos += 0.24;
+                        item.SignalHits.Add(new SignalHit
+                        {
+                            Code = "franchise_next",
+                            Family = SignalFamily.Continuity,
+                            Delta = 0.24,
+                            Label = $"系列续集追看({item.FranchiseName}第{item.FranchiseOrder}部)",
+                        });
                     }
                     else if (franchiseSpoilerIds.Contains(item.InternalId))
                     {
                         item.IsFranchiseSpoiler = true;
-                        contextBonus -= !string.IsNullOrEmpty(targetSingleUid) ? 0.55 : 0.28;
+                        contNeg += isSingleUser ? 0.52 : 0.26;
                     }
 
-                    // v5.0 Dim 2: Filmography Gap (unwatched work by an auteur/actor the user frequently watches & favorites)
-                    if (!targetPlayedIds.Contains(item.InternalId) && filmographyGapCreators.Count > 0)
+                    // Finale Push (75%-95% of series watched!) vs regular Series Catch-up
+                    if (item.IsSeriesCatchup)
+                    {
+                        var isFinalePush = item.TotalEpisodeCount >= 4 &&
+                                           item.UserPlayedEpisodeCount >= 3 &&
+                                           item.UserPlayedEpisodeCount < item.TotalEpisodeCount &&
+                                           ((double)item.UserPlayedEpisodeCount / item.TotalEpisodeCount) >= 0.72;
+                        var delta = isFinalePush ? 0.24 : 0.16;
+                        contPos += delta;
+                        var remain = Math.Max(1, item.TotalEpisodeCount - item.UserPlayedEpisodeCount);
+                        var lbl = isFinalePush
+                            ? $"临门一脚收官(仅剩最后{remain}集)"
+                            : (string.IsNullOrEmpty(item.SeriesCatchupNote) ? "高分剧集回血续追" : $"剧集续追({item.SeriesCatchupNote})");
+                        item.SignalHits.Add(new SignalHit { Code = isFinalePush ? "finale_push" : "series_catchup", Family = SignalFamily.Continuity, Delta = delta, Label = lbl });
+                    }
+
+                    // Completionist Milestone (only 1-2 works left in library!) & Filmography Gap
+                    if (!targetPlayedIds.Contains(item.InternalId))
                     {
                         var peopleList = (item.People != null && item.People.Count > 0)
-                            ? item.People
-                            : (!string.IsNullOrWhiteSpace(item.LeadPerson) ? new List<string> { item.LeadPerson } : null);
-                        if (peopleList != null)
+                            ? item.People.Take(5).Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()).ToList()
+                            : (!string.IsNullOrWhiteSpace(item.LeadPerson) ? new List<string> { item.LeadPerson.Trim() } : null);
+
+                        if (peopleList != null && peopleList.Count > 0)
                         {
-                            var creatorHit = peopleList.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && filmographyGapCreators.Contains(p));
-                            if (!string.IsNullOrEmpty(creatorHit))
+                            var milestoneHit = peopleList.FirstOrDefault(p => completionistMilestones.ContainsKey(p));
+                            if (!string.IsNullOrEmpty(milestoneHit))
                             {
-                                item.FilmographyGapCreator = creatorHit;
-                                contextBonus += 0.22;
+                                item.FilmographyGapCreator = milestoneHit;
+                                contPos += 0.20;
+                                item.SignalHits.Add(new SignalHit
+                                {
+                                    Code = "completionist_milestone",
+                                    Family = SignalFamily.Continuity,
+                                    Delta = 0.20,
+                                    Label = $"全集收集里程碑({milestoneHit}库内共{completionistMilestones[milestoneHit]}部仅差最后1~2部)",
+                                });
+                            }
+                            else
+                            {
+                                var gapHit = peopleList.FirstOrDefault(p => filmographyGapCreators.Contains(p));
+                                if (!string.IsNullOrEmpty(gapHit))
+                                {
+                                    item.FilmographyGapCreator = gapHit;
+                                    contPos += 0.14;
+                                    item.SignalHits.Add(new SignalHit
+                                    {
+                                        Code = "filmography_gap",
+                                        Family = SignalFamily.Continuity,
+                                        Delta = 0.14,
+                                        Label = $"大师/常追影人补完({gapHit})",
+                                    });
+                                }
+                            }
+
+                            // Bridge Film ("双厨狂喜": unwatched work matching >= 2 distinct favorite creators!)
+                            if (favoriteCreators.Count >= 2)
+                            {
+                                var matchedFavs = peopleList.Where(p => favoriteCreators.Contains(p)).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToList();
+                                if (matchedFavs.Count >= 2)
+                                {
+                                    discBonus += 0.16;
+                                    item.SignalHits.Add(new SignalHit
+                                    {
+                                        Code = "bridge_film",
+                                        Family = SignalFamily.Discovery,
+                                        Delta = 0.16,
+                                        Label = $"双厨狂喜桥接片({matchedFavs[0]}×{matchedFavs[1]})",
+                                    });
+                                }
                             }
                         }
                     }
 
-                    // v5.0 Dim 5: Anti-Bubble Wildcard (Top-tier Bayesian masterpiece in a genre/region/decade user has NEVER watched)
+                    if (postBingeSim >= 0.25)
+                    {
+                        item.IsPostBingeMatch = true;
+                        var pb = Math.Min(0.14, postBingeSim * 0.24);
+                        contPos += pb;
+                        item.SignalHits.Add(new SignalHit { Code = "post_binge", Family = SignalFamily.Continuity, Delta = pb, Label = "刚看完接档推荐" });
+                    }
+
+                    if (seasonalSim >= 0.22)
+                    {
+                        item.IsSeasonalMemoryMatch = true;
+                        var sm = Math.Min(0.12, seasonalSim * 0.20);
+                        contPos += sm;
+                        item.SignalHits.Add(new SignalHit { Code = "seasonal_memory", Family = SignalFamily.Continuity, Delta = sm, Label = "去年同月口味记忆" });
+                    }
+
+                    if (item.IsUpgradeRewatch)
+                    {
+                        contPos += 0.18;
+                        item.SignalHits.Add(new SignalHit
+                        {
+                            Code = "upgrade_rewatch",
+                            Family = SignalFamily.Continuity,
+                            Delta = 0.18,
+                            Label = string.IsNullOrEmpty(item.QualityBadge) ? "顶配洗版重温" : $"顶配洗版重温({item.QualityBadge})",
+                        });
+                    }
+                    else if (item.IsNostalgiaRewatch)
+                    {
+                        contPos += 0.12;
+                        item.SignalHits.Add(new SignalHit { Code = "nostalgia_rewatch", Family = SignalFamily.Continuity, Delta = 0.12, Label = "久违重温红心经典" });
+                    }
+
+                    // External Watchlist Ready in Local Library
+                    if (watchlist != null && MatchesWatchlist(item, watchlist))
+                    {
+                        contPos += 0.22;
+                        item.SignalHits.Add(new SignalHit { Code = "watchlist_ready", Family = SignalFamily.Continuity, Delta = 0.22, Label = "你的外部想看清单库内已就绪" });
+                    }
+
+                    // --- FAMILY 3: CONTEXT (soft-capped [-0.08, +0.22]) ---
+                    if (!isAdult)
+                    {
+                        // Holiday & Season mood match
+                        if (cal != null && cal.SeasonalMoodKeywords.Count > 0 && MatchesKeywords(item, cal.SeasonalMoodKeywords))
+                        {
+                            ctxPos += !string.IsNullOrEmpty(cal.HolidayLabel) ? 0.10 : 0.04;
+                        }
+
+                        // Festival Season & Offline Prestige Awards Table
+                        var awardLabel = CalendarContext.LookupPrestigeAward(item.TmdbKey);
+                        if (!string.IsNullOrEmpty(awardLabel))
+                        {
+                            var awardDelta = (cal != null && !string.IsNullOrEmpty(cal.FestivalLabel)) ? 0.10 : 0.05;
+                            ctxPos += awardDelta;
+                            item.SignalHits.Add(new SignalHit { Code = "prestige_award", Family = SignalFamily.Context, Delta = awardDelta, Label = awardLabel });
+                        }
+                        else if (cal != null && !string.IsNullOrEmpty(cal.FestivalLabel))
+                        {
+                            var reg = !string.IsNullOrWhiteSpace(item.Region) ? item.Region : CalendarContext.NormalizeRegion(item.ProductionLocations);
+                            if (!string.IsNullOrEmpty(reg) && cal.FestivalRegions.Contains(reg) &&
+                                (MatchesKeywords(item, cal.FestivalGenres) || normRating >= 0.70))
+                            {
+                                ctxPos += 0.06;
+                            }
+                        }
+
+                        // Personal watch-time runtime preference OR Weekday/Weekend default pacing
+                        if (item.RuntimeMinutes.HasValue && item.RuntimeMinutes.Value > 0)
+                        {
+                            var rt = item.RuntimeMinutes.Value;
+                            if (personalPreferredRuntime.HasValue)
+                            {
+                                if (Math.Abs(rt - personalPreferredRuntime.Value) <= 22) ctxPos += 0.05;
+                            }
+                            else if (cal != null)
+                            {
+                                if (cal.PreferLongRuntime && (rt >= 135 || string.Equals(item.MediaType, "Series", StringComparison.OrdinalIgnoreCase)))
+                                    ctxPos += 0.04;
+                                else if (!cal.PreferLongRuntime && rt >= 75 && rt <= 125)
+                                    ctxPos += 0.04;
+                            }
+
+                            // Weekday <=95m light-watch budget candidate
+                            if (cal != null && !cal.PreferLongRuntime &&
+                                !string.Equals(item.MediaType, "Series", StringComparison.OrdinalIgnoreCase) &&
+                                rt >= 65 && rt <= 95 && normRating >= 0.55)
+                            {
+                                isRuntimeBudget = true;
+                            }
+                        }
+
+                        // Completed bingeable miniseries (Ended & <= 10 episodes on weekend/holiday)
+                        if (cal != null && cal.PreferLongRuntime &&
+                            string.Equals(item.MediaType, "Series", StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(item.SeriesStatus, "Ended", StringComparison.OrdinalIgnoreCase) &&
+                            item.TotalEpisodeCount >= 3 && item.TotalEpisodeCount <= 10 &&
+                            normRating >= 0.55)
+                        {
+                            ctxPos += 0.09;
+                            item.SignalHits.Add(new SignalHit { Code = "completed_miniseries", Family = SignalFamily.Context, Delta = 0.09, Label = $"周末可一气呵成的完结短剧({item.TotalEpisodeCount}集)" });
+                        }
+
+                        // Theatrical Now-Playing / Upcoming Prequel Link!
+                        if (theatrical != null && TryMatchTheatricalPrequel(item, theatrical, out var theatricalTitle))
+                        {
+                            ctxPos += 0.18;
+                            item.SignalHits.Add(new SignalHit { Code = "theatrical_prequel", Family = SignalFamily.Context, Delta = 0.18, Label = $"院线新片《{theatricalTitle}》热映/将映 · 重温库内前作" });
+                        }
+
+                        // TMDB Weekly Trending
+                        if (tmdbTrending != null && tmdbTrending.Count > 0 &&
+                            !string.IsNullOrEmpty(item.TmdbKey) && tmdbTrending.Contains(item.TmdbKey))
+                        {
+                            item.IsTmdbTrending = true;
+                            ctxPos += 0.16;
+                            item.SignalHits.Add(new SignalHit { Code = "tmdb_trending", Family = SignalFamily.Context, Delta = 0.16, Label = "全网TMDB本周热播×库内已有" });
+                        }
+
+                        // Weather Mood
+                        if (weather != null && weather.MoodKeywords != null && weather.MoodKeywords.Count > 0 &&
+                            MatchesKeywords(item, weather.MoodKeywords))
+                        {
+                            ctxPos += 0.08;
+                        }
+
+                        // Anniversary
+                        if (string.IsNullOrEmpty(item.AnniversaryNote))
+                        {
+                            item.AnniversaryNote = CalendarContext.ComputeAnniversaryNote(item.PremiereDateUtc, item.ProductionYear, todayLocal);
+                        }
+
+                        if (!string.IsNullOrEmpty(item.AnniversaryNote))
+                        {
+                            ctxPos += 0.07;
+                            item.SignalHits.Add(new SignalHit { Code = "anniversary", Family = SignalFamily.Context, Delta = 0.07, Label = item.AnniversaryNote });
+                        }
+
+                        // Foreign-language film missing Chinese subtitles -> gentle penalty
+                        if (item.IsForeignLanguage && !item.HasChineseSubtitle)
+                        {
+                            ctxNeg += 0.08;
+                        }
+                    }
+
+                    // Cast/Director/Actress birthday works for ALL archetypes
+                    if (!string.IsNullOrEmpty(item.BirthdayPersonNote))
+                    {
+                        ctxPos += 0.11;
+                        item.SignalHits.Add(new SignalHit { Code = "birthday", Family = SignalFamily.Context, Delta = 0.11, Label = item.BirthdayPersonNote });
+                    }
+
+                    // Server Buzz (2+ peers watched in last 14d, strictly excluding self)
+                    if (peerBuzz >= 2)
+                    {
+                        var bz = Math.Min(0.14, 0.07 + (peerBuzz - 2) * 0.025);
+                        ctxPos += bz;
+                        item.SignalHits.Add(new SignalHit { Code = "server_buzz", Family = SignalFamily.Context, Delta = bz, Label = $"友邻近14天热看({peerBuzz}人)" });
+                    }
+
+                    // --- FAMILY 4: DISCOVERY ---
+                    // IMDb Certified Hidden Gem (5k..45k votes & IMDb >= 7.8)
+                    if (item.ImdbVotes.HasValue && item.ImdbRating.HasValue &&
+                        item.ImdbVotes.Value >= 5000 && item.ImdbVotes.Value <= 45000 &&
+                        item.ImdbRating.Value >= 7.8)
+                    {
+                        discBonus += 0.15;
+                        item.SignalHits.Add(new SignalHit { Code = "imdb_hidden_gem", Family = SignalFamily.Discovery, Delta = 0.15, Label = $"IMDb认证小众遗珠({item.ImdbRating.Value:0.0}分/{item.ImdbVotes.Value / 1000.0:0.0}k票)" });
+                    }
+
+                    // Critic vs Audience Divergence Slot (Guilty Pleasure vs Critic Darling)
+                    if (!isAdult && item.CommunityRating.HasValue && item.CriticRating.HasValue && item.CriticRating.Value > 0 && !item.IsLowVoteOutlier)
+                    {
+                        var critic10 = item.CriticRating.Value / 10.0;
+                        var gap = item.CommunityRating.Value - critic10;
+                        if (gap >= 1.8 && item.CommunityRating.Value >= 7.5)
+                        {
+                            isDivergenceSlot = true;
+                            discBonus += 0.10;
+                            item.SignalHits.Add(new SignalHit { Code = "guilty_pleasure", Family = SignalFamily.Discovery, Delta = 0.10, Label = $"口碑反差解压爽片(观众{item.CommunityRating.Value:0.0} vs 影评{critic10:0.0})" });
+                        }
+                        else if (gap <= -1.6 && critic10 >= 8.2)
+                        {
+                            isDivergenceSlot = true;
+                            discBonus += 0.10;
+                            item.SignalHits.Add(new SignalHit { Code = "critic_darling", Family = SignalFamily.Discovery, Delta = 0.10, Label = $"影评人私藏实验作(影评{critic10:0.0} vs 观众{item.CommunityRating.Value:0.0})" });
+                        }
+                    }
+
+                    // Binge-Fatigue Palette Cleanser (signal tag added ONLY if actually picked for the cleanser slot!)
+                    if (needPaletteCleanser && !isAdult && MatchesKeywords(item, LightUpbeatGenres) &&
+                        !MatchesKeywords(item, DarkHeavyGenres) &&
+                        (!item.RuntimeMinutes.HasValue || item.RuntimeMinutes.Value <= 120) &&
+                        normRating >= 0.45)
+                    {
+                        isPaletteCleanser = true;
+                    }
+
+                    // Dusty Gems (in library >= 180d, 0 plays, high quality)
+                    if (plays == 0 && item.DateCreatedUtc.HasValue && item.DateCreatedUtc.Value <= dustyCutoff && normRating >= 0.55)
+                    {
+                        item.IsDustyGem = true;
+                        discBonus += 0.14;
+                        item.SignalHits.Add(new SignalHit { Code = "dusty_gem", Family = SignalFamily.Discovery, Delta = 0.14, Label = "吃灰高分遗珠" });
+                    }
+
+                    // Cult Classics (1..5 plays, >= 60% favorite rate)
+                    if (plays >= 1 && plays <= 5 && favs >= 1 && ((double)favs / plays) >= 0.6)
+                    {
+                        item.IsCultGem = true;
+                        discBonus += 0.16;
+                        item.SignalHits.Add(new SignalHit { Code = "cult_gem", Family = SignalFamily.Discovery, Delta = 0.16, Label = "高红心率小众神作" });
+                    }
+
+                    // Anti-Bubble Wildcard (Top-tier Bayesian masterpiece in unseen genre/region/decade)
                     if (hasHistoryForWildcard && !item.IsFranchiseSpoiler && !item.IsLowVoteOutlier && effRating >= topFivePctRating)
                     {
                         var wildcardReason = DetectAntiBubbleReason(item, seenGenres, seenRegions, seenDecades);
@@ -372,89 +827,47 @@ namespace Emby.DailyPicks.Engine
                         {
                             item.IsAntiBubbleWildcard = true;
                             item.WildcardReason = wildcardReason;
-                            exploreBonus += 0.16;
-                        }
-                    }
-
-                    // v5.0 Dim 6: Seasonal Personal Memory (prior-year same calendar month habit)
-                    if (seasonalSim >= 0.22)
-                    {
-                        item.IsSeasonalMemoryMatch = true;
-                        contextBonus += Math.Min(0.16, seasonalSim * 0.26);
-                    }
-
-                    // v5.0 Dim 7: Series Catch-up (user watched >=3 episodes & paused or new episodes arrived)
-                    if (item.IsSeriesCatchup)
-                    {
-                        contextBonus += 0.22;
-                    }
-
-                    // v5.0 Dim 8: Local Live Weather Mood (Open-Meteo)
-                    if (weather != null && weather.MoodKeywords != null && weather.MoodKeywords.Count > 0)
-                    {
-                        var wMatch = (item.Genres != null && item.Genres.Any(g => weather.MoodKeywords.Contains(g)))
-                                     || (item.Tags != null && item.Tags.Any(t => weather.MoodKeywords.Contains(t)));
-                        if (wMatch)
-                        {
-                            contextBonus += 0.11;
-                        }
-                    }
-
-                    // v5.0 Dim 9: TMDB Weekly Global Trending Match
-                    if (tmdbTrending != null && tmdbTrending.Count > 0 &&
-                        !string.IsNullOrEmpty(item.TmdbKey) &&
-                        tmdbTrending.Contains(item.TmdbKey))
-                    {
-                        item.IsTmdbTrending = true;
-                        contextBonus += 0.24;
-                    }
-
-                    // v5.0 Dim 10: Global Film Festival / Awards Season
-                    if (cal != null && !string.IsNullOrEmpty(cal.FestivalLabel))
-                    {
-                        var reg = !string.IsNullOrWhiteSpace(item.Region)
-                            ? item.Region
-                            : CalendarContext.NormalizeRegion(item.ProductionLocations);
-                        var regMatch = !string.IsNullOrEmpty(reg) && cal.FestivalRegions.Contains(reg);
-                        var genMatch = item.Genres != null && item.Genres.Any(g => cal.FestivalGenres.Contains(g));
-                        if (regMatch && (genMatch || normRating >= 0.65))
-                        {
-                            contextBonus += 0.08;
+                            discBonus += 0.14;
+                            item.SignalHits.Add(new SignalHit { Code = "anti_bubble", Family = SignalFamily.Discovery, Delta = 0.14, Label = $"反茧房拓圈({wildcardReason})" });
                         }
                     }
                 }
 
-                // Serendipity / Explore score [0, 1]
-                var underWatched = plays == 0 ? 1.0 : (plays == 1 ? 0.62 : 1.0 / (1.0 + Math.Log(1.0 + plays)));
-                var novelty = hasTasteProfile ? Clamp01(1.0 - Math.Abs(taste - 0.18) * 1.1) : 0.65;
-                var explore = Clamp01(underWatched * 0.50 + novelty * 0.22 + quality * 0.20 + exploreBonus);
+                // Soft-saturated orthogonal family totals (guarantees Affinity & MMR scale NEVER break!)
+                var continuityDelta = SoftCapPos(contPos, 0.28) - Math.Min(0.55, contNeg);
+                var contextDelta = SoftCapPos(ctxPos, 0.22) - Math.Min(0.08, ctxNeg);
+                var discoveryDelta = SoftCapPos(discBonus, 0.26);
+                var negPenalty = negShrinkFactor * 0.55 * negSim;
 
-                // Abandoned negative penalty (Dim 7)
-                var negPenalty = hasNegProfile ? (0.55 * negSim) : 0.0;
+                var underWatched = plays == 0 ? 1.0 : (plays == 1 ? 0.62 : 1.0 / (1.0 + Math.Log(1.0 + plays)));
+                var novelty = hasTasteProfile ? Clamp01(1.0 - Math.Abs(normTaste - 0.25) * 1.1) : 0.65;
+                var explore = Clamp01(underWatched * 0.48 + novelty * 0.20 + quality * 0.20 + discoveryDelta);
 
                 var jitter = rng.NextDouble();
+                var affinityExtra = Math.Min(0.22, peerSemanticBonus) + promptSemanticBonus;
 
                 double exploitRel;
-                if (hasTasteProfile && hasCf)
+                if ((hasTasteProfile || coupleProfiles.Count >= 2) && hasCf)
                 {
-                    exploitRel = 0.36 * taste + 0.24 * cf + 0.22 * quality + 0.10 * jitter + contextBonus - negPenalty;
+                    exploitRel = 0.36 * normTaste + 0.24 * cf + 0.22 * quality + 0.08 * jitter + affinityExtra + continuityDelta + contextDelta - negPenalty;
                 }
-                else if (hasTasteProfile)
+                else if (hasTasteProfile || coupleProfiles.Count >= 2)
                 {
-                    exploitRel = 0.48 * taste + 0.32 * quality + 0.10 * jitter + contextBonus - negPenalty;
+                    exploitRel = 0.48 * normTaste + 0.32 * quality + 0.08 * jitter + affinityExtra + continuityDelta + contextDelta - negPenalty;
                 }
                 else if (hasCf)
                 {
-                    exploitRel = 0.42 * cf + 0.38 * quality + 0.12 * jitter + contextBonus - negPenalty;
+                    exploitRel = 0.42 * cf + 0.38 * quality + 0.10 * jitter + affinityExtra + continuityDelta + contextDelta - negPenalty;
                 }
                 else
                 {
-                    exploitRel = 0.56 * quality + 0.24 * freshness + 0.12 * jitter + contextBonus - negPenalty;
+                    exploitRel = 0.56 * quality + 0.24 * freshness + 0.10 * jitter + affinityExtra + continuityDelta + contextDelta - negPenalty;
                 }
 
-                var freshRel = 0.44 * quality + 0.36 * freshness + 0.12 * jitter + contextBonus * 0.55 - negPenalty;
-                var exploreRel = 0.50 * explore + 0.32 * quality + 0.12 * jitter + exploreBonus * 0.4 - negPenalty
-                                 - (item.IsFranchiseSpoiler ? 0.45 : 0.0);
+                // Fresh channel stays dedicated to fresh arrivals (does not get hijacked by old franchise/trending items, still respects spoiler guard!)
+                var spoilerPenalty = item.IsFranchiseSpoiler ? (isSingleUser ? 0.45 : 0.25) : 0.0;
+                var freshRel = 0.44 * quality + 0.38 * freshness + 0.10 * jitter + contextDelta * 0.35 - spoilerPenalty - negPenalty;
+                var exploreRel = 0.52 * explore + 0.30 * quality + 0.10 * jitter + contextDelta * 0.25 - spoilerPenalty - negPenalty;
 
                 scored.Add(new ScoredCandidate
                 {
@@ -463,37 +876,46 @@ namespace Emby.DailyPicks.Engine
                     ExploitScore = exploitRel,
                     FreshScore = freshRel,
                     ExploreScore = exploreRel,
+                    IsPaletteCleanser = isPaletteCleanser,
+                    IsRuntimeBudget = isRuntimeBudget,
+                    IsDivergenceSlot = isDivergenceSlot,
                 });
             }
 
-            // 6. Channel quotas (Exploit / Fresh / Explore)
+            // 9. Channel quotas & dedicated Discovery slots (taken cleanly out of explore/total budget)
             var explorePct = Math.Max(0, Math.Min(60, rule.ExplorationPercent));
-            var exploreQuota = (int)Math.Round(targetCount * (explorePct / 100.0));
-            var remaining = Math.Max(0, targetCount - exploreQuota);
-            var exploitQuota = (int)Math.Round(remaining * 0.68);
+            var exploreQuota = (int)Math.Round(targetCount * (explorePct / 100.0), MidpointRounding.AwayFromZero);
+
+            var wildcardQuota = (rich && hasHistoryForWildcard && exploreQuota > 0 && targetCount >= 5)
+                ? Math.Min(exploreQuota, targetCount >= 24 ? 2 : 1)
+                : 0;
+            var cleanserQuota = (rich && needPaletteCleanser && !isAdult && targetCount >= 8) ? 1 : 0;
+            var runtimeQuota = (rich && cal != null && !cal.PreferLongRuntime && !isAdult && targetCount >= 8) ? 1 : 0;
+            var divergenceQuota = (rich && !isAdult && targetCount >= 12) ? 1 : 0;
+
+            var mainExploreQuota = Math.Max(0, exploreQuota - wildcardQuota);
+            var mainTarget = Math.Max(0, targetCount - wildcardQuota - cleanserQuota - runtimeQuota - divergenceQuota);
+            var remaining = Math.Max(0, mainTarget - mainExploreQuota);
+            var exploitQuota = (int)Math.Round(remaining * 0.68, MidpointRounding.AwayFromZero);
             var freshQuota = Math.Max(0, remaining - exploitQuota);
 
-            // 7. Diversity strength (MMR lambda = 1 - diversityStrength)
             var div = Math.Max(0.0, Math.Min(0.8, rule.DiversityStrength));
             var lambda = 1.0 - div;
 
-            // 8. Optional Movie/Series ratio quota when MediaTypes == "Both"
-            var isMixed = string.Equals(rule.MediaTypes, "Both", StringComparison.OrdinalIgnoreCase);
+            var isMixed = string.Equals((rule.MediaTypes ?? "").Trim(), "Both", StringComparison.OrdinalIgnoreCase);
             var moviePct = Math.Max(0, Math.Min(100, rule.MovieRatioPercent));
             var enforceMediaRatio = isMixed && moviePct > 0 && moviePct < 100;
-            var movieQuota = enforceMediaRatio ? (int)Math.Round(targetCount * (moviePct / 100.0)) : targetCount;
+            var movieQuota = enforceMediaRatio ? (int)Math.Round(targetCount * (moviePct / 100.0), MidpointRounding.AwayFromZero) : targetCount;
             var seriesQuota = enforceMediaRatio ? Math.Max(0, targetCount - movieQuota) : targetCount;
             var maxRewatchSlots = Math.Max(1, Math.Min(2, targetCount / 12));
             var maxCatchupSlots = Math.Max(1, Math.Min(3, targetCount / 8));
-            var wildcardQuota = (rich && hasHistoryForWildcard && targetCount >= 5)
-                ? (targetCount >= 24 ? 2 : 1)
-                : 0;
 
-            var schedule = BuildChannelSchedule(exploitQuota, freshQuota, exploreQuota);
+            var schedule = BuildChannelSchedule(exploitQuota, freshQuota, mainExploreQuota);
 
             var selected = new List<ScoredCandidate>(targetCount);
             var usedIds = new HashSet<long>();
             var leadCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var maxSimToSelected = new double[scored.Count]; // O(N*K*d) incremental MMR cache!
             var pickedMovies = 0;
             var pickedSeries = 0;
             var pickedRewatches = 0;
@@ -520,8 +942,9 @@ namespace Emby.DailyPicks.Engine
                 return true;
             }
 
-            void RecordPick(ScoredCandidate pick)
+            void RecordPick(int pickedIdx)
             {
+                var pick = scored[pickedIdx];
                 selected.Add(pick);
                 usedIds.Add(pick.Item.InternalId);
                 if (string.Equals(pick.Item.MediaType, "Series", StringComparison.OrdinalIgnoreCase)) pickedSeries++;
@@ -534,18 +957,30 @@ namespace Emby.DailyPicks.Engine
                     leadCounts[pick.Item.LeadPerson] =
                         leadCounts.TryGetValue(pick.Item.LeadPerson, out var cnt) ? cnt + 1 : 1;
                 }
+
+                // Incrementally update maxSimToSelected in O(N * d) once per pick!
+                var pickVec = pick.Vector;
+                if (pickVec != null && pickVec.Count > 0)
+                {
+                    for (var j = 0; j < scored.Count; j++)
+                    {
+                        if (usedIds.Contains(scored[j].Item.InternalId)) continue;
+                        var sim = Dot(scored[j].Vector, pickVec);
+                        if (sim > maxSimToSelected[j]) maxSimToSelected[j] = sim;
+                    }
+                }
             }
 
-            ScoredCandidate PickBestMmr(Channel ch, bool strictMedia, bool strictLead, bool strictRewatch, bool onlyWildcard = false)
+            int PickBestMmrIndex(Channel ch, bool strictMedia, bool strictLead, bool strictRewatch, Func<ScoredCandidate, bool> slotFilter = null)
             {
-                ScoredCandidate best = null;
+                var bestIdx = -1;
                 var bestMmr = double.NegativeInfinity;
 
-                for (var i = 0; i < scored.Count; i++)
+                for (var idx = 0; idx < scored.Count; idx++)
                 {
-                    var cand = scored[i];
+                    var cand = scored[idx];
                     if (usedIds.Contains(cand.Item.InternalId)) continue;
-                    if (onlyWildcard && !cand.Item.IsAntiBubbleWildcard) continue;
+                    if (slotFilter != null && !slotFilter(cand)) continue;
                     if (!CanPickMedia(cand.Item, strictMedia) ||
                         !CanPickLead(cand.Item, strictLead) ||
                         !CanPickRewatch(cand.Item, strictRewatch))
@@ -557,55 +992,65 @@ namespace Emby.DailyPicks.Engine
                         ? cand.ExploitScore
                         : (ch == Channel.Fresh ? cand.FreshScore : cand.ExploreScore);
 
-                    var maxSim = 0.0;
-                    for (var j = 0; j < selected.Count; j++)
-                    {
-                        var sim = Dot(cand.Vector, selected[j].Vector);
-                        if (sim > maxSim) maxSim = sim;
-                    }
-
-                    var mmr = lambda * rel - (1.0 - lambda) * maxSim;
+                    // Scale positive relevance cleanly into [0, 1] so MMR lambda stays calibrated against [0, 1] cosine similarity
+                    var normRel = Math.Min(1.0, rel / 1.15);
+                    var mmr = lambda * normRel - (1.0 - lambda) * maxSimToSelected[idx];
                     if (mmr > bestMmr)
                     {
                         bestMmr = mmr;
-                        best = cand;
+                        bestIdx = idx;
                     }
                 }
 
-                return best;
+                return bestIdx;
             }
 
-            // Reserve dedicated Anti-Bubble Wildcard slot(s) first if available (Dim 5)
-            var wildcardPicked = 0;
-            for (var w = 0; w < wildcardQuota && selected.Count < targetCount; w++)
-            {
-                var wp = PickBestMmr(Channel.Explore, strictMedia: true, strictLead: true, strictRewatch: true, onlyWildcard: true)
-                         ?? PickBestMmr(Channel.Explore, strictMedia: false, strictLead: true, strictRewatch: true, onlyWildcard: true);
-                if (wp == null) break;
-                RecordPick(wp);
-                wildcardPicked++;
-            }
-
+            // 10. Main Exploit/Fresh/Explore MMR loop FIRST (so special Discovery slots never distort top Exploit MMR!)
             foreach (var ch in schedule)
             {
-                if (selected.Count >= targetCount) break;
+                if (selected.Count >= mainTarget) break;
 
-                var pick = PickBestMmr(ch, strictMedia: true, strictLead: true, strictRewatch: true)
-                           ?? PickBestMmr(ch, strictMedia: true, strictLead: false, strictRewatch: true)
-                           ?? PickBestMmr(ch, strictMedia: false, strictLead: true, strictRewatch: true)
-                           ?? PickBestMmr(ch, strictMedia: false, strictLead: false, strictRewatch: false);
-
-                if (pick == null) break;
-                RecordPick(pick);
+                var idx = PickBestMmrIndex(ch, true, true, true);
+                if (idx < 0) idx = PickBestMmrIndex(ch, true, false, true);
+                if (idx < 0) idx = PickBestMmrIndex(ch, false, true, true);
+                if (idx < 0) idx = PickBestMmrIndex(ch, false, false, false);
+                if (idx < 0) break;
+                RecordPick(idx);
             }
 
-            // Move wildcard(s) near the back half so top picks still feel immediately on-taste
-            if (wildcardPicked > 0 && selected.Count > wildcardPicked + 2)
+            // 11. Dedicated Discovery slots appended cleanly near the tail (strictMedia: true always preserved!):
+            //     Palette Cleanser, Weekday <=95m Budget, Critic/Audience Divergence, and Anti-Bubble Wildcard
+            void TryPickSpecialSlot(int count, Channel ch, Func<ScoredCandidate, bool> filter, string slotTagLabel = null)
             {
-                var wilds = selected.Take(wildcardPicked).ToList();
-                selected.RemoveRange(0, wildcardPicked);
-                var insertAt = Math.Max(1, selected.Count - Math.Min(3, selected.Count / 3));
-                selected.InsertRange(insertAt, wilds);
+                for (var s = 0; s < count && selected.Count < targetCount; s++)
+                {
+                    var idx = PickBestMmrIndex(ch, true, true, true, filter);
+                    if (idx >= 0)
+                    {
+                        if (!string.IsNullOrEmpty(slotTagLabel) && !scored[idx].Item.SignalHits.Any(h => h.Label == slotTagLabel))
+                        {
+                            scored[idx].Item.SignalHits.Add(new SignalHit { Code = "slot_tag", Family = SignalFamily.Discovery, Delta = 0.12, Label = slotTagLabel });
+                        }
+
+                        RecordPick(idx);
+                    }
+                }
+            }
+
+            TryPickSpecialSlot(cleanserQuota, Channel.Explore, c => c.IsPaletteCleanser, "连看暗黑片后的轻松解腻调剂");
+            TryPickSpecialSlot(runtimeQuota, Channel.Exploit, c => c.IsRuntimeBudget, "今晚95分钟无压力轻享");
+            TryPickSpecialSlot(divergenceQuota, Channel.Explore, c => c.IsDivergenceSlot);
+            TryPickSpecialSlot(wildcardQuota, Channel.Explore, c => c.Item.IsAntiBubbleWildcard);
+
+            // Top up any unfilled special slots back via Exploit/Explore MMR
+            while (selected.Count < targetCount)
+            {
+                var idx = PickBestMmrIndex(Channel.Exploit, true, true, true);
+                if (idx < 0) idx = PickBestMmrIndex(Channel.Explore, true, false, true);
+                if (idx < 0) idx = PickBestMmrIndex(Channel.Exploit, false, true, true);
+                if (idx < 0) idx = PickBestMmrIndex(Channel.Exploit, false, false, false);
+                if (idx < 0) break;
+                RecordPick(idx);
             }
 
             return selected.Select(x => x.Item).ToList();
@@ -620,10 +1065,84 @@ namespace Emby.DailyPicks.Engine
             public double ExploitScore;
             public double FreshScore;
             public double ExploreScore;
+            public bool IsPaletteCleanser;
+            public bool IsRuntimeBudget;
+            public bool IsDivergenceSlot;
         }
 
         private static readonly Dictionary<string, double> EmptyVec =
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+        private static double SoftCapPos(double x, double maxCap)
+        {
+            if (x <= 0.0 || maxCap <= 0.0) return 0.0;
+            return maxCap * (1.0 - Math.Exp(-x / maxCap));
+        }
+
+        private static (double Low, double High) ComputeQuantiles(double[] values, double qLow, double qHigh)
+        {
+            if (values == null || values.Length == 0) return (0.0, 1.0);
+            var copy = (double[])values.Clone();
+            Array.Sort(copy);
+            var iLow = Math.Max(0, Math.Min(copy.Length - 1, (int)Math.Floor(copy.Length * qLow)));
+            var iHigh = Math.Max(0, Math.Min(copy.Length - 1, (int)Math.Floor(copy.Length * qHigh)));
+            return (copy[iLow], copy[iHigh]);
+        }
+
+        private static string NormalizeUserId(string userId)
+        {
+            if (string.IsNullOrWhiteSpace(userId)) return string.Empty;
+            return userId.Trim().Replace("-", string.Empty).ToLowerInvariant();
+        }
+
+        private static bool MatchesKeywords(CandidateItem item, HashSet<string> keywords)
+        {
+            if (item == null || keywords == null || keywords.Count == 0) return false;
+            if (item.Genres != null && item.Genres.Any(g => !string.IsNullOrWhiteSpace(g) && keywords.Contains(g.Trim()))) return true;
+            if (item.Tags != null && item.Tags.Any(t => !string.IsNullOrWhiteSpace(t) && keywords.Contains(t.Trim()))) return true;
+            return false;
+        }
+
+        private static bool MatchesWatchlist(CandidateItem item, WatchlistContextInfo watchlist)
+        {
+            if (item == null || watchlist == null) return false;
+            if (!string.IsNullOrEmpty(item.TmdbKey) && watchlist.TmdbKeys.Contains(item.TmdbKey)) return true;
+            if (!string.IsNullOrWhiteSpace(item.Name) && watchlist.NormalizedTitles.Count > 0)
+            {
+                var norm = ExternalSignalsClient.NormalizeWatchlistTitle(item.Name);
+                if (!string.IsNullOrEmpty(norm) && watchlist.NormalizedTitles.Contains(norm)) return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryMatchTheatricalPrequel(CandidateItem item, TheatricalContextInfo theatrical, out string matchedTitle)
+        {
+            matchedTitle = string.Empty;
+            if (item == null || theatrical == null || theatrical.NormalizedTitles.Count == 0) return false;
+            // Skip if this item itself IS the currently playing theatrical movie
+            if (!string.IsNullOrEmpty(item.TmdbKey) && item.TmdbKey.StartsWith("Movie:", StringComparison.OrdinalIgnoreCase))
+            {
+                var idPart = item.TmdbKey.Substring(6);
+                if (theatrical.TmdbMovieIds.Contains(idPart)) return false;
+            }
+
+            var itemStem = ExternalSignalsClient.ExtractFranchiseStem(item.FranchiseName);
+            if (!string.IsNullOrEmpty(itemStem) && theatrical.NormalizedTitles.TryGetValue(itemStem, out matchedTitle) &&
+                !string.Equals(item.Name?.Trim(), matchedTitle, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var nameStem = ExternalSignalsClient.ExtractFranchiseStem(item.Name);
+            if (!string.IsNullOrEmpty(nameStem) && theatrical.NormalizedTitles.TryGetValue(nameStem, out matchedTitle) &&
+                !string.Equals(item.Name?.Trim(), matchedTitle, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
 
         private static List<Channel> BuildChannelSchedule(int exploit, int fresh, int explore)
         {
@@ -669,9 +1188,11 @@ namespace Emby.DailyPicks.Engine
                     foreach (var p in people)
                     {
                         if (string.IsNullOrWhiteSpace(p)) continue;
-                        feats["p:" + p.Trim()] = idx == 0 ? 1.45 : (idx <= 2 ? 1.1 : 0.85);
+                        var key = "p:" + p.Trim();
+                        var w = idx == 0 ? 1.45 : (idx <= 2 ? 1.1 : 0.85);
+                        if (!feats.TryGetValue(key, out var prevW) || w > prevW) feats[key] = w;
                         idx++;
-                        if (idx >= 5) break;
+                        if (idx >= 6) break;
                     }
                 }
 
@@ -691,15 +1212,20 @@ namespace Emby.DailyPicks.Engine
                     }
                 }
 
+                if (it.TmdbKeywords != null)
+                {
+                    foreach (var kw in it.TmdbKeywords.Take(6))
+                    {
+                        if (!string.IsNullOrWhiteSpace(kw)) feats["k:" + kw.Trim()] = 0.90;
+                    }
+                }
+
                 if (includeRegion)
                 {
                     var reg = !string.IsNullOrWhiteSpace(it.Region)
                         ? it.Region
                         : CalendarContext.NormalizeRegion(it.ProductionLocations);
-                    if (!string.IsNullOrWhiteSpace(reg))
-                    {
-                        feats["r:" + reg.Trim()] = 0.95;
-                    }
+                    if (!string.IsNullOrWhiteSpace(reg)) feats["r:" + reg.Trim()] = 0.95;
                 }
 
                 if (it.ProductionYear.HasValue && it.ProductionYear.Value >= 1920)
@@ -742,7 +1268,7 @@ namespace Emby.DailyPicks.Engine
             return normalized;
         }
 
-        private static double InteractionWeight(UserInteraction x, DateTime todayUtc)
+        private static double InteractionWeight(UserInteraction x, DateTime nowUtc)
         {
             var w = 0.0;
             if (x.IsFavorite) w += 5.0;
@@ -752,7 +1278,7 @@ namespace Emby.DailyPicks.Engine
 
             if (x.LastPlayedDateUtc.HasValue)
             {
-                var days = Math.Max(0.0, (todayUtc - x.LastPlayedDateUtc.Value).TotalDays);
+                var days = Math.Max(0.0, (nowUtc - x.LastPlayedDateUtc.Value).TotalDays);
                 var decay = 0.35 + 0.65 * Math.Exp(-days / 90.0);
                 w = x.IsFavorite ? (w * (0.65 + 0.35 * decay)) : (w * decay);
             }
@@ -763,21 +1289,21 @@ namespace Emby.DailyPicks.Engine
         private static Dictionary<string, double> BuildUserTasteProfile(
             List<UserInteraction> interactions,
             Dictionary<long, Dictionary<string, double>> vectors,
-            string profileUserId,
-            DateTime todayUtc)
+            string normalizedProfileUserId,
+            DateTime nowUtc)
         {
             var profile = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             if (interactions.Count == 0) return profile;
 
-            var targetSingleUser = !string.IsNullOrWhiteSpace(profileUserId);
+            var targetSingleUser = !string.IsNullOrWhiteSpace(normalizedProfileUserId);
             var perUserTotals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             var weightedRows = new List<(string UserId, long ItemId, double Weight)>();
 
             foreach (var x in interactions)
             {
-                if (targetSingleUser && !string.Equals(x.UserId, profileUserId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (targetSingleUser && !string.Equals(x.UserId, normalizedProfileUserId, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!vectors.ContainsKey(x.ItemInternalId)) continue;
-                var w = InteractionWeight(x, todayUtc);
+                var w = InteractionWeight(x, nowUtc);
                 if (w <= 0) continue;
 
                 weightedRows.Add((x.UserId, x.ItemInternalId, w));
@@ -797,49 +1323,115 @@ namespace Emby.DailyPicks.Engine
             return NormalizeVector(profile);
         }
 
-        private static Dictionary<string, double> BuildNegativeProfile(
-            List<UserInteraction> abandoned,
-            Dictionary<long, Dictionary<string, double>> vectors,
-            string profileUserId)
+        private static float[] BuildEmbeddingCentroid(
+            List<UserInteraction> targetInteractions,
+            Dictionary<long, float[]> itemEmbeddings,
+            DateTime nowUtc,
+            bool normalizePerUser)
         {
-            var profile = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            if (abandoned == null || abandoned.Count == 0) return profile;
-
-            var targetSingleUser = !string.IsNullOrWhiteSpace(profileUserId);
-            foreach (var x in abandoned)
+            var perUserTotals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var rows = new List<(string UserId, float[] Vec, double Weight)>();
+            foreach (var x in targetInteractions)
             {
-                if (targetSingleUser && !string.Equals(x.UserId, profileUserId, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!vectors.TryGetValue(x.ItemInternalId, out var vec)) continue;
-                foreach (var kv in vec)
+                if (!itemEmbeddings.TryGetValue(x.ItemInternalId, out var vec) || vec == null || vec.Length == 0) continue;
+                var w = InteractionWeight(x, nowUtc);
+                if (w <= 0) continue;
+                rows.Add((x.UserId, vec, w));
+                if (normalizePerUser)
                 {
-                    profile[kv.Key] = profile.TryGetValue(kv.Key, out var cur) ? cur + kv.Value : kv.Value;
+                    perUserTotals[x.UserId] = perUserTotals.TryGetValue(x.UserId, out var cur) ? cur + w : w;
                 }
             }
 
-            return NormalizeVector(profile);
+            if (rows.Count == 0) return null;
+            var sum = new float[rows[0].Vec.Length];
+            var count = 0;
+            foreach (var (uid, vec, w) in rows)
+            {
+                if (vec.Length != sum.Length) continue;
+                var scale = normalizePerUser ? (1.0 / Math.Sqrt(Math.Max(1.0, perUserTotals[uid]))) : 1.0;
+                var effW = (float)(w * scale);
+                for (var i = 0; i < vec.Length; i++) sum[i] += vec[i] * effW;
+                count++;
+            }
+
+            if (count == 0) return null;
+            double normSq = 0;
+            for (var i = 0; i < sum.Length; i++) normSq += sum[i] * sum[i];
+            if (normSq <= 1e-12) return null;
+            var inv = (float)(1.0 / Math.Sqrt(normSq));
+            for (var i = 0; i < sum.Length; i++) sum[i] *= inv;
+            return sum;
+        }
+
+        private static (Dictionary<string, double> Vector, int SampleCount) BuildNegativeProfile(
+            List<UserInteraction> abandoned,
+            Dictionary<long, Dictionary<string, double>> vectors,
+            string normalizedProfileUserId,
+            List<string> coupleUids)
+        {
+            var profile = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            if (abandoned == null || abandoned.Count == 0) return (profile, 0);
+
+            var targetSingleUser = !string.IsNullOrWhiteSpace(normalizedProfileUserId);
+            var isCouple = coupleUids != null && coupleUids.Count >= 2;
+            var perUserCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var matched = new List<UserInteraction>();
+
+            foreach (var x in abandoned)
+            {
+                if (isCouple && !coupleUids.Contains(x.UserId, StringComparer.OrdinalIgnoreCase)) continue;
+                if (!isCouple && targetSingleUser && !string.Equals(x.UserId, normalizedProfileUserId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!vectors.ContainsKey(x.ItemInternalId)) continue;
+                matched.Add(x);
+                perUserCount[x.UserId] = perUserCount.TryGetValue(x.UserId, out var c) ? c + 1 : 1;
+            }
+
+            foreach (var x in matched)
+            {
+                var scale = (targetSingleUser || isCouple) ? 1.0 : (1.0 / Math.Sqrt(Math.Max(1.0, perUserCount[x.UserId])));
+                foreach (var kv in vectors[x.ItemInternalId])
+                {
+                    profile[kv.Key] = profile.TryGetValue(kv.Key, out var cur) ? cur + kv.Value * scale : kv.Value * scale;
+                }
+            }
+
+            return (NormalizeVector(profile), matched.Count);
         }
 
         private static Dictionary<string, double> BuildRecentFinishedProfile(
             List<UserInteraction> positive,
             Dictionary<long, Dictionary<string, double>> vectors,
-            string profileUserId,
-            DateTime todayUtc)
+            HashSet<string> targetUserIds,
+            DateTime nowUtc)
         {
             var profile = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             if (positive == null || positive.Count == 0) return profile;
 
-            var cutoff = todayUtc.AddDays(-14);
-            var targetSingleUser = !string.IsNullOrWhiteSpace(profileUserId);
+            var cutoff = nowUtc.AddDays(-14);
+            var filterUsers = targetUserIds != null && targetUserIds.Count > 0;
+            var singleUser = targetUserIds != null && targetUserIds.Count == 1;
+            var perUserCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var matched = new List<(UserInteraction X, double Recency)>();
 
             foreach (var x in positive)
             {
                 if (!x.Played || !x.LastPlayedDateUtc.HasValue || x.LastPlayedDateUtc.Value < cutoff) continue;
-                if (targetSingleUser && !string.Equals(x.UserId, profileUserId, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!vectors.TryGetValue(x.ItemInternalId, out var vec)) continue;
-                var recency = 1.0 + Math.Max(0.0, 14.0 - (todayUtc - x.LastPlayedDateUtc.Value).TotalDays) / 14.0;
-                foreach (var kv in vec)
+                if (filterUsers && !targetUserIds.Contains(x.UserId)) continue;
+                if (!vectors.ContainsKey(x.ItemInternalId)) continue;
+                var ageDays = Math.Max(0.0, (nowUtc - x.LastPlayedDateUtc.Value).TotalDays);
+                var recency = 1.0 + Math.Max(0.0, 14.0 - ageDays) / 14.0;
+                matched.Add((x, recency));
+                perUserCount[x.UserId] = perUserCount.TryGetValue(x.UserId, out var c) ? c + 1 : 1;
+            }
+
+            foreach (var (x, recency) in matched)
+            {
+                var scale = singleUser ? 1.0 : (1.0 / Math.Sqrt(Math.Max(1.0, perUserCount[x.UserId])));
+                var w = recency * scale;
+                foreach (var kv in vectors[x.ItemInternalId])
                 {
-                    profile[kv.Key] = profile.TryGetValue(kv.Key, out var cur) ? cur + kv.Value * recency : kv.Value * recency;
+                    profile[kv.Key] = profile.TryGetValue(kv.Key, out var cur) ? cur + kv.Value * w : kv.Value * w;
                 }
             }
 
@@ -849,37 +1441,77 @@ namespace Emby.DailyPicks.Engine
         private static Dictionary<string, double> BuildSeasonalMemoryProfile(
             List<UserInteraction> positive,
             Dictionary<long, Dictionary<string, double>> vectors,
-            string profileUserId,
-            DateTime todayUtc)
+            HashSet<string> targetUserIds,
+            DateTime todayLocal)
         {
             var profile = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             if (positive == null || positive.Count == 0) return profile;
 
-            var targetSingleUser = !string.IsNullOrWhiteSpace(profileUserId);
-            var todayDoy = todayUtc.DayOfYear;
+            var filterUsers = targetUserIds != null && targetUserIds.Count > 0;
+            var singleUser = targetUserIds != null && targetUserIds.Count == 1;
+            var todayDoy = todayLocal.DayOfYear;
+            var perUserCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var matched = new List<(UserInteraction X, double Weight)>();
 
             foreach (var x in positive)
             {
                 if (!x.LastPlayedDateUtc.HasValue) continue;
-                var lp = x.LastPlayedDateUtc.Value;
-                if (lp.Year >= todayUtc.Year) continue;
-                if (targetSingleUser && !string.Equals(x.UserId, profileUserId, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!vectors.TryGetValue(x.ItemInternalId, out var vec)) continue;
+                var lpLocal = x.LastPlayedDateUtc.Value.ToLocalTime();
+                if (lpLocal.Year >= todayLocal.Year) continue;
+                if (filterUsers && !targetUserIds.Contains(x.UserId)) continue;
+                if (!vectors.ContainsKey(x.ItemInternalId)) continue;
 
-                var delta = Math.Abs(lp.DayOfYear - todayDoy);
+                var delta = Math.Abs(lpLocal.DayOfYear - todayDoy);
                 var circularDelta = Math.Min(delta, 365 - delta);
                 if (circularDelta > 20) continue;
 
                 var weight = (x.IsFavorite ? 2.0 : 1.0) * (1.0 - circularDelta / 25.0);
-                foreach (var kv in vec)
+                matched.Add((x, weight));
+                perUserCount[x.UserId] = perUserCount.TryGetValue(x.UserId, out var c) ? c + 1 : 1;
+            }
+
+            foreach (var (x, weight) in matched)
+            {
+                var scale = singleUser ? 1.0 : (1.0 / Math.Sqrt(Math.Max(1.0, perUserCount[x.UserId])));
+                var effW = weight * scale;
+                foreach (var kv in vectors[x.ItemInternalId])
                 {
-                    profile[kv.Key] = profile.TryGetValue(kv.Key, out var cur) ? cur + kv.Value * weight : kv.Value * weight;
+                    profile[kv.Key] = profile.TryGetValue(kv.Key, out var cur) ? cur + kv.Value * effW : kv.Value * effW;
                 }
             }
 
             return NormalizeVector(profile);
         }
 
+        private static HashSet<long> ComputeCoupleIntersectionPlayedIds(
+            List<UserInteraction> targetInteractions,
+            List<string> coupleUids)
+        {
+            if (coupleUids == null || coupleUids.Count == 0) return new HashSet<long>();
+            var playedByUid = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var u in coupleUids) playedByUid[u] = new HashSet<long>();
+            foreach (var x in targetInteractions)
+            {
+                if ((x.Played || x.PlayCount > 0) && playedByUid.TryGetValue(x.UserId, out var set))
+                {
+                    set.Add(x.ItemInternalId);
+                }
+            }
+
+            HashSet<long> shared = null;
+            foreach (var set in playedByUid.Values)
+            {
+                if (shared == null) shared = new HashSet<long>(set);
+                else shared.IntersectWith(set);
+            }
+
+            return shared ?? new HashSet<long>();
+        }
+
+        /// <summary>
+        /// Franchise continuity indexed strictly by FranchiseOrder (not raw list index),
+        /// handling multi-version duplicates (1080p + 4K both Order=1) and missing Part 1 cleanly.
+        /// </summary>
         private static void ComputeFranchiseContinuity(
             IEnumerable<CandidateItem> allItems,
             HashSet<long> targetPlayedIds,
@@ -902,90 +1534,114 @@ namespace Emby.DailyPicks.Engine
 
             foreach (var kv in groups)
             {
-                var ordered = kv.Value
-                    .OrderBy(x => x.FranchiseOrder)
-                    .ThenBy(x => x.ProductionYear ?? int.MaxValue)
-                    .ToList();
-                if (ordered.Count < 2) continue;
+                var distinctOrders = kv.Value.Select(x => x.FranchiseOrder).Distinct().OrderBy(o => o).ToList();
+                if (distinctOrders.Count < 2) continue;
 
-                // Find highest watched order index in this franchise
-                var highestPlayedIdx = -1;
-                for (var i = 0; i < ordered.Count; i++)
+                var highestPlayedOrder = 0;
+                foreach (var it in kv.Value)
                 {
-                    if (targetPlayedIds.Contains(ordered[i].InternalId))
+                    if (targetPlayedIds.Contains(it.InternalId) && it.FranchiseOrder > highestPlayedOrder)
                     {
-                        highestPlayedIdx = i;
+                        highestPlayedOrder = it.FranchiseOrder;
                     }
                 }
 
-                if (highestPlayedIdx >= 0)
+                if (highestPlayedOrder > 0)
                 {
-                    // Next unwatched entry right after highestPlayedIdx gets FranchiseNext boost!
-                    if (highestPlayedIdx + 1 < ordered.Count)
+                    var nextOrder = distinctOrders.FirstOrDefault(o => o > highestPlayedOrder);
+                    foreach (var it in kv.Value)
                     {
-                        franchiseNextIds.Add(ordered[highestPlayedIdx + 1].InternalId);
-                    }
-
-                    // Entries skipping ahead (highestPlayedIdx + 2 and beyond) get spoiler guard
-                    for (var i = highestPlayedIdx + 2; i < ordered.Count; i++)
-                    {
-                        franchiseSpoilerIds.Add(ordered[i].InternalId);
+                        if (isSingleUser && nextOrder > 0 && it.FranchiseOrder == nextOrder && !targetPlayedIds.Contains(it.InternalId))
+                        {
+                            franchiseNextIds.Add(it.InternalId);
+                        }
+                        else if (nextOrder > 0 && it.FranchiseOrder > nextOrder)
+                        {
+                            franchiseSpoilerIds.Add(it.InternalId);
+                        }
                     }
                 }
                 else
                 {
-                    // User hasn't watched part 1 yet -> guard parts 2+ against jumping mid-franchise
-                    for (var i = 1; i < ordered.Count; i++)
+                    // Nothing watched yet -> guard all FranchiseOrder >= 2 against jumping mid-franchise
+                    foreach (var it in kv.Value)
                     {
-                        if (isSingleUser || ordered[i].FranchiseOrder >= 2)
+                        if (it.FranchiseOrder >= 2)
                         {
-                            franchiseSpoilerIds.Add(ordered[i].InternalId);
+                            franchiseSpoilerIds.Add(it.InternalId);
                         }
                     }
                 }
             }
         }
 
-        private static void ComputeFilmographyGapCreators(
+        private static void ComputeCreatorAffinityAndMilestones(
             List<UserInteraction> targetInteractions,
             Dictionary<long, CandidateItem> allItemsById,
             bool isSingleUser,
-            HashSet<string> creatorsOut)
+            HashSet<string> gapCreatorsOut,
+            Dictionary<string, int> completionistMilestonesOut,
+            HashSet<string> favoriteCreatorsOut)
         {
             if (targetInteractions == null || targetInteractions.Count == 0) return;
 
-            var watchedByPerson = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
-            var favByPerson = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+            // Total distinct works per creator in the library (deduped by DedupKey)
+            var libraryWorksByPerson = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var it in allItemsById.Values)
+            {
+                var workKey = !string.IsNullOrWhiteSpace(it.DedupKey) ? it.DedupKey : ("id:" + it.InternalId);
+                var people = (it.People != null && it.People.Count > 0)
+                    ? it.People.Take(5)
+                    : (!string.IsNullOrWhiteSpace(it.LeadPerson) ? new[] { it.LeadPerson } : Array.Empty<string>());
+                foreach (var p in people)
+                {
+                    if (string.IsNullOrWhiteSpace(p)) continue;
+                    var nm = p.Trim();
+                    if (!libraryWorksByPerson.TryGetValue(nm, out var set))
+                    {
+                        set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        libraryWorksByPerson[nm] = set;
+                    }
+
+                    set.Add(workKey);
+                }
+            }
+
+            var watchedByPerson = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var favByPerson = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var x in targetInteractions)
             {
                 if (!allItemsById.TryGetValue(x.ItemInternalId, out var it)) continue;
+                var workKey = !string.IsNullOrWhiteSpace(it.DedupKey) ? it.DedupKey : ("id:" + it.InternalId);
                 var people = (it.People != null && it.People.Count > 0)
-                    ? it.People
-                    : (!string.IsNullOrWhiteSpace(it.LeadPerson) ? new List<string> { it.LeadPerson } : null);
-                if (people == null) continue;
+                    ? it.People.Take(5)
+                    : (!string.IsNullOrWhiteSpace(it.LeadPerson) ? new[] { it.LeadPerson } : Array.Empty<string>());
 
-                foreach (var p in people.Take(4))
+                foreach (var p in people)
                 {
                     if (string.IsNullOrWhiteSpace(p)) continue;
-                    var name = p.Trim();
-                    if (!watchedByPerson.TryGetValue(name, out var wset))
+                    var nm = p.Trim();
+                    if (x.Played || x.PlayCount > 0)
                     {
-                        wset = new HashSet<long>();
-                        watchedByPerson[name] = wset;
-                    }
+                        if (!watchedByPerson.TryGetValue(nm, out var wset))
+                        {
+                            wset = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            watchedByPerson[nm] = wset;
+                        }
 
-                    wset.Add(x.ItemInternalId);
+                        wset.Add(workKey);
+                    }
 
                     if (x.IsFavorite)
                     {
-                        if (!favByPerson.TryGetValue(name, out var fset))
+                        if (!favByPerson.TryGetValue(nm, out var fset))
                         {
-                            fset = new HashSet<long>();
-                            favByPerson[name] = fset;
+                            fset = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            favByPerson[nm] = fset;
                         }
 
-                        fset.Add(x.ItemInternalId);
+                        fset.Add(workKey);
                     }
                 }
             }
@@ -997,11 +1653,130 @@ namespace Emby.DailyPicks.Engine
                 var qualifies = isSingleUser
                     ? (fCount >= 2 || (wCount >= 3 && fCount >= 1 && (double)fCount / wCount >= 0.4))
                     : (fCount >= 3 && wCount >= 4);
+
                 if (qualifies)
                 {
-                    creatorsOut.Add(kv.Key);
+                    gapCreatorsOut.Add(kv.Key);
+                    favoriteCreatorsOut.Add(kv.Key);
+
+                    if (isSingleUser && libraryWorksByPerson.TryGetValue(kv.Key, out var totalWorks))
+                    {
+                        var remaining = totalWorks.Count - wCount;
+                        if (totalWorks.Count >= 4 && remaining >= 1 && remaining <= 2)
+                        {
+                            completionistMilestonesOut[kv.Key] = totalWorks.Count;
+                        }
+                    }
                 }
             }
+        }
+
+        private static bool DetectBingeFatigue(
+            List<UserInteraction> targetInteractions,
+            Dictionary<long, CandidateItem> allItemsById,
+            DateTime nowUtc)
+        {
+            var cutoff = nowUtc.AddDays(-7);
+            var recent = targetInteractions
+                .Where(x => x.Played && x.LastPlayedDateUtc.HasValue && x.LastPlayedDateUtc.Value >= cutoff && allItemsById.ContainsKey(x.ItemInternalId))
+                .OrderByDescending(x => x.LastPlayedDateUtc.Value)
+                .Take(3)
+                .ToList();
+
+            if (recent.Count < 2) return false;
+            // Require the most recent play to be dark/heavy AND at least 2 of the latest 3 plays to be dark/heavy
+            if (!MatchesKeywords(allItemsById[recent[0].ItemInternalId], DarkHeavyGenres)) return false;
+            var heavyCount = recent.Count(x => MatchesKeywords(allItemsById[x.ItemInternalId], DarkHeavyGenres));
+            return heavyCount >= 2;
+        }
+
+        private static int? ComputePersonalTimeRuntimePreference(
+            List<UserInteraction> targetInteractions,
+            Dictionary<long, CandidateItem> allItemsById,
+            bool isWeekend)
+        {
+            var runtimes = new List<int>();
+            foreach (var x in targetInteractions)
+            {
+                if (!x.Played || !x.LastPlayedDateUtc.HasValue) continue;
+                var dow = x.LastPlayedDateUtc.Value.ToLocalTime().DayOfWeek;
+                var watchWasWeekend = dow == DayOfWeek.Friday || dow == DayOfWeek.Saturday || dow == DayOfWeek.Sunday;
+                if (watchWasWeekend != isWeekend) continue;
+                if (!allItemsById.TryGetValue(x.ItemInternalId, out var it)) continue;
+                if (string.Equals(it.MediaType, "Series", StringComparison.OrdinalIgnoreCase)) continue;
+                if (it.RuntimeMinutes.HasValue && it.RuntimeMinutes.Value >= 50 && it.RuntimeMinutes.Value <= 240)
+                {
+                    runtimes.Add(it.RuntimeMinutes.Value);
+                }
+            }
+
+            if (runtimes.Count < 5) return null;
+            runtimes.Sort();
+            return runtimes[runtimes.Count / 2];
+        }
+
+        private static Dictionary<long, string> ComputeTasteTwinRecommendations(
+            List<UserInteraction> positive,
+            string normalizedUserId)
+        {
+            var result = new Dictionary<long, string>();
+            var byUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+            var favsByUser = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var x in positive)
+            {
+                if (!byUser.TryGetValue(x.UserId, out var set))
+                {
+                    set = new HashSet<long>();
+                    byUser[x.UserId] = set;
+                }
+
+                set.Add(x.ItemInternalId);
+
+                if (x.IsFavorite)
+                {
+                    if (!favsByUser.TryGetValue(x.UserId, out var fset))
+                    {
+                        fset = new HashSet<long>();
+                        favsByUser[x.UserId] = fset;
+                    }
+
+                    fset.Add(x.ItemInternalId);
+                }
+            }
+
+            if (!byUser.TryGetValue(normalizedUserId, out var mySet) || mySet.Count < 3) return result;
+
+            var peers = new List<(string PeerId, double Sim)>();
+            foreach (var kv in byUser)
+            {
+                if (string.Equals(kv.Key, normalizedUserId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (kv.Value.Count < 3) continue;
+                var overlap = 0;
+                foreach (var id in mySet)
+                {
+                    if (kv.Value.Contains(id)) overlap++;
+                }
+
+                if (overlap < 2) continue;
+                var sim = overlap / Math.Sqrt((double)mySet.Count * kv.Value.Count);
+                if (sim >= 0.15) peers.Add((kv.Key, sim));
+            }
+
+            foreach (var (peerId, sim) in peers.OrderByDescending(p => p.Sim).Take(2))
+            {
+                if (!favsByUser.TryGetValue(peerId, out var peerFavs)) continue;
+                var pct = Math.Min(99, (int)Math.Round(sim * 100));
+                foreach (var fid in peerFavs)
+                {
+                    if (!mySet.Contains(fid) && !result.ContainsKey(fid))
+                    {
+                        result[fid] = $"口味双生子友邻红心私藏(重合度{pct}%)";
+                    }
+                }
+            }
+
+            return result;
         }
 
         private static void CollectSeenTaxonomy(
@@ -1043,10 +1818,10 @@ namespace Emby.DailyPicks.Engine
         {
             if (item.Genres != null && item.Genres.Count > 0)
             {
-                var unseenGenre = item.Genres.FirstOrDefault(g => !string.IsNullOrWhiteSpace(g) && !seenGenres.Contains(g.Trim()));
-                if (!string.IsNullOrEmpty(unseenGenre) && item.Genres.All(g => !seenGenres.Contains(g.Trim())))
+                var nonEmpty = item.Genres.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()).ToList();
+                if (nonEmpty.Count > 0 && nonEmpty.All(g => !seenGenres.Contains(g)))
                 {
-                    return $"从未涉猎的「{unseenGenre}」高分神作";
+                    return $"从未涉猎的「{nonEmpty[0]}」高分神作";
                 }
             }
 
@@ -1077,30 +1852,58 @@ namespace Emby.DailyPicks.Engine
 
         /// <summary>
         /// Three-layer Bayesian weighted rating &amp; small-sample outlier protection:
-        /// 1) When true VoteCount is known (from Emby TMDB cache or NFO &lt;votes&gt;), apply IMDB Bayesian shrinkage:
-        ///    R_eff = (v / (v + m)) * R + (m / (v + m)) * C
-        /// 2) When VoteCount is unavailable, use CriticRating / review corroboration / local play consensus as confidence proof.
-        /// 3) Uncorroborated extreme ratings (&gt;= 9.4, especially exact 10.0) are shrunk conservatively toward pool mean
-        ///    so 1-2 vote 10.0 outliers never outrank verified classics.
+        /// 1) Prefers true vote counts (IMDb dataset votes or Emby TMDB cache / NFO &lt;votes&gt;, strictly &gt; 0)
+        ///    with capped prior mean C &lt;= 7.6 and m &gt;= 1.0.
+        /// 2) Emby CriticRating is always 0..100 percentage scale (divided by 10.0).
+        /// 3) Unverified exact 10.0 ceiling ratings (without CriticRating or VoteCount) always shrink conservatively.
         /// </summary>
         public static double ComputeBayesianRating(CandidateItem item, double poolMeanRating, out bool isLowVoteOutlier, double m = 50.0)
         {
             isLowVoteOutlier = false;
             if (item == null) return poolMeanRating;
 
-            var raw = item.CommunityRating ?? poolMeanRating;
+            var safeM = Math.Max(1.0, m);
+            var raw = item.CommunityRating ?? item.ImdbRating ?? poolMeanRating;
             var priorMean = Math.Min(poolMeanRating, 7.6);
             var hasCritic = item.CriticRating.HasValue && item.CriticRating.Value > 0;
-            var critic10 = hasCritic
-                ? (item.CriticRating.Value > 10.0 ? item.CriticRating.Value / 10.0 : item.CriticRating.Value)
-                : 0.0;
-            var corroborated = hasCritic || item.HasReviewCorroboration || item.GlobalPlayUsers >= 2 || item.GlobalFavoriteUsers >= 1;
+            // Emby stores CriticRating on a 0..100 scale (e.g. Rotten Tomatoes 9% -> 0.9, 89% -> 8.9)
+            var critic10 = hasCritic ? Clamp(item.CriticRating.Value / 10.0, 0.0, 10.0) : 0.0;
+            var corroborated = hasCritic || item.HasReviewCorroboration || item.GlobalFavoriteUsers >= 2;
 
-            double eff;
-            if (item.VoteCount.HasValue && item.VoteCount.Value >= 0)
+            // Choose strongest available real vote count (> 0)
+            int? bestVotes = null;
+            double bestRaw = raw;
+            if (item.ImdbVotes.HasValue && item.ImdbVotes.Value > 0 && item.ImdbRating.HasValue && item.ImdbRating.Value > 0)
             {
-                var v = (double)item.VoteCount.Value;
-                eff = (v / (v + m)) * raw + (m / (v + m)) * priorMean;
+                if (!item.VoteCount.HasValue || item.ImdbVotes.Value >= item.VoteCount.Value)
+                {
+                    bestVotes = item.ImdbVotes.Value;
+                    // Guard against small-sample local TMDB rating (e.g. 2 votes = 10.0) inheriting 50k IMDb votes!
+                    var lowLocalVotes = !item.VoteCount.HasValue || item.VoteCount.Value < 30;
+                    if (item.ImdbVotes.Value >= 200 && lowLocalVotes)
+                    {
+                        bestRaw = item.CommunityRating.HasValue
+                            ? (item.CommunityRating.Value * 0.15 + item.ImdbRating.Value * 0.85)
+                            : item.ImdbRating.Value;
+                    }
+                    else
+                    {
+                        bestRaw = item.CommunityRating.HasValue
+                            ? (item.CommunityRating.Value * 0.55 + item.ImdbRating.Value * 0.45)
+                            : item.ImdbRating.Value;
+                    }
+                }
+            }
+
+            if (!bestVotes.HasValue && item.VoteCount.HasValue && item.VoteCount.Value > 0)
+            {
+                bestVotes = item.VoteCount.Value;
+            }
+
+            if (bestVotes.HasValue && bestVotes.Value > 0)
+            {
+                var v = (double)bestVotes.Value;
+                var eff = (v / (v + safeM)) * bestRaw + (safeM / (v + safeM)) * priorMean;
                 if (v < 25 && raw >= 9.0 && !corroborated)
                 {
                     isLowVoteOutlier = true;
@@ -1114,31 +1917,27 @@ namespace Emby.DailyPicks.Engine
                 return eff;
             }
 
-            // No VoteCount available: fall back to confidence-based shrinkage
             if (hasCritic)
             {
                 return raw * 0.78 + critic10 * 0.22;
             }
 
-            // Exact 10.0 without VoteCount or CriticRating is almost always a 1-3 vote 5-star ceiling artifact
             if (raw >= 9.95 && item.GlobalFavoriteUsers < 3)
             {
                 isLowVoteOutlier = true;
                 const double virtualVotes = 5.0;
-                return (virtualVotes / (virtualVotes + m)) * raw + (m / (virtualVotes + m)) * priorMean;
+                return (virtualVotes / (virtualVotes + safeM)) * raw + (safeM / (virtualVotes + safeM)) * priorMean;
             }
 
             if (!corroborated && raw >= 9.6)
             {
-                // Unverified 9.6-9.94 without CriticRating/corroboration is almost always a tiny-sample outlier
                 isLowVoteOutlier = true;
                 const double virtualVotes = 18.0;
-                return (virtualVotes / (virtualVotes + m)) * raw + (m / (virtualVotes + m)) * priorMean;
+                return (virtualVotes / (virtualVotes + safeM)) * raw + (safeM / (virtualVotes + safeM)) * priorMean;
             }
 
             if (!corroborated && raw > priorMean)
             {
-                // Gentle stabilization for unverified above-prior ratings
                 return raw * 0.94 + priorMean * 0.06;
             }
 
@@ -1157,10 +1956,16 @@ namespace Emby.DailyPicks.Engine
             return vec;
         }
 
+        /// <summary>
+        /// De-biased Multi-user Item-Item Collaborative Filtering:
+        /// Excludes profileUserId from seedUsers (eliminating self-co-occurrence inflation)
+        /// and normalizes maxRaw strictly over candidate items in activePoolIds.
+        /// </summary>
         private static Dictionary<long, double> ComputeCollaborativeScores(
             List<UserInteraction> interactions,
-            string profileUserId,
-            DateTime todayUtc)
+            HashSet<string> targetUserIds,
+            HashSet<long> activePoolIds,
+            DateTime nowUtc)
         {
             var result = new Dictionary<long, double>();
             if (interactions.Count < 4) return result;
@@ -1170,7 +1975,7 @@ namespace Emby.DailyPicks.Engine
 
             foreach (var x in interactions)
             {
-                var w = InteractionWeight(x, todayUtc);
+                var w = InteractionWeight(x, nowUtc);
                 if (w <= 0) continue;
 
                 if (!itemUsers.TryGetValue(x.ItemInternalId, out var uMap))
@@ -1192,12 +1997,23 @@ namespace Emby.DailyPicks.Engine
 
             if (userItems.Count < 2) return result;
 
+            var hasTargetUsers = targetUserIds != null && targetUserIds.Count > 0;
             var seeds = new Dictionary<long, double>();
-            if (!string.IsNullOrWhiteSpace(profileUserId) &&
-                userItems.TryGetValue(profileUserId, out var myItems) &&
-                myItems.Count > 0)
+            if (hasTargetUsers)
             {
-                foreach (var kv in myItems.OrderByDescending(k => k.Value).Take(30)) seeds[kv.Key] = kv.Value;
+                var combinedSeeds = new Dictionary<long, double>();
+                foreach (var tuid in targetUserIds)
+                {
+                    if (userItems.TryGetValue(tuid, out var myItems) && myItems.Count > 0)
+                    {
+                        foreach (var kv in myItems)
+                        {
+                            combinedSeeds[kv.Key] = combinedSeeds.TryGetValue(kv.Key, out var cur) ? cur + kv.Value : kv.Value;
+                        }
+                    }
+                }
+
+                foreach (var kv in combinedSeeds.OrderByDescending(k => k.Value).Take(30)) seeds[kv.Key] = kv.Value;
             }
             else
             {
@@ -1229,11 +2045,18 @@ namespace Emby.DailyPicks.Engine
 
                 foreach (var su in seedUsers)
                 {
+                    // Critical fix: exclude target user(s) from co-occurrence loop so self/couple overlap doesn't crush peer CF!
+                    if (hasTargetUsers && targetUserIds.Contains(su.Key))
+                    {
+                        continue;
+                    }
+
                     if (!userItems.TryGetValue(su.Key, out var coItems)) continue;
                     var userDamp = 1.0 / Math.Log(2.0 + coItems.Count);
                     foreach (var co in coItems)
                     {
                         if (co.Key == seedId) continue;
+                        if (activePoolIds != null && !activePoolIds.Contains(co.Key)) continue;
                         var contrib = su.Value * co.Value * userDamp;
                         dotWithSeed[co.Key] = dotWithSeed.TryGetValue(co.Key, out var cur) ? cur + contrib : contrib;
                     }
@@ -1272,5 +2095,6 @@ namespace Emby.DailyPicks.Engine
         }
 
         private static double Clamp01(double v) => v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+        private static double Clamp(double v, double lo, double hi) => v < lo ? lo : (v > hi ? hi : v);
     }
 }

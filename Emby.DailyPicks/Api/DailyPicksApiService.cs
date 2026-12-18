@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Emby.DailyPicks.Configuration;
 using Emby.DailyPicks.Services;
+using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
@@ -41,7 +42,7 @@ namespace Emby.DailyPicks.Api
         public int TimeoutSeconds { get; set; }
     }
 
-    [Route("/DailyPicks/TestExternal", "POST", Summary = "Test optional Open-Meteo weather and TMDB trending external signals")]
+    [Route("/DailyPicks/TestExternal", "POST", Summary = "Test optional Open-Meteo weather, TMDB trending/theatrical, and Watchlist RSS signals")]
     [Authenticated(Roles = "Admin")]
     public class TestExternalSignalsRequest : IReturn<ExternalSignalsTestResult>
     {
@@ -50,6 +51,8 @@ namespace Emby.DailyPicks.Api
         public string WeatherLatitude { get; set; }
         public string WeatherLongitude { get; set; }
         public string TmdbApiKey { get; set; }
+        public bool EnableTheatricalLinks { get; set; } = true;
+        public string WatchlistRssUrls { get; set; }
     }
 
     [Route("/DailyPicks/UserPicks", "GET", Summary = "Get personalized daily pick ItemIds for a user (falls back to shared rule picks)")]
@@ -106,11 +109,14 @@ namespace Emby.DailyPicks.Api
         public List<RuleSyncResult> Results { get; set; } = new List<RuleSyncResult>();
     }
 
-    public class DailyPicksApiService : IService
+    public class DailyPicksApiService : IService, IRequiresRequest
     {
         private readonly ILibraryManager _libraryManager;
         private readonly IUserManager _userManager;
+        private readonly IAuthorizationContext _authContext;
         private readonly DailyPicksService _service;
+
+        public IRequest Request { get; set; }
 
         public DailyPicksApiService(
             ILibraryManager libraryManager,
@@ -118,11 +124,13 @@ namespace Emby.DailyPicks.Api
             IPlaylistManager playlistManager,
             IUserManager userManager,
             IUserDataManager userDataManager,
+            IAuthorizationContext authContext,
             IJsonSerializer jsonSerializer,
             ILogManager logManager)
         {
             _libraryManager = libraryManager;
             _userManager = userManager;
+            _authContext = authContext;
             _service = new DailyPicksService(
                 libraryManager,
                 collectionManager,
@@ -140,12 +148,7 @@ namespace Emby.DailyPicks.Api
             var folders = _libraryManager.GetVirtualFolders() ?? new List<MediaBrowser.Model.Entities.VirtualFolderInfo>();
             foreach (var vf in folders)
             {
-                if (vf == null || string.IsNullOrWhiteSpace(vf.ItemId))
-                {
-                    continue;
-                }
-
-                // Skip boxsets / playlists virtual containers from source library options
+                if (vf == null || string.IsNullOrWhiteSpace(vf.ItemId)) continue;
                 var ct = vf.CollectionType ?? string.Empty;
                 if (string.Equals(ct, "boxsets", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(ct, "playlists", StringComparison.OrdinalIgnoreCase))
@@ -197,7 +200,40 @@ namespace Emby.DailyPicks.Api
 
         public UserPicksLookupResult Get(GetUserPicksRequest request)
         {
-            return _service.GetUserPicks(request?.RuleId, request?.UserId);
+            if (_authContext == null || Request == null)
+            {
+                throw new SecurityException("无法验证请求身份。");
+            }
+
+            var auth = _authContext.GetAuthorizationInfo(Request);
+            if (auth == null || (auth.User == null && string.IsNullOrWhiteSpace(auth.Token)))
+            {
+                throw new SecurityException("未认证请求。");
+            }
+
+            // Fail-closed: Admin is either an Administrator user OR a server-level API key (User == null, Token present)
+            var isAdmin = (auth.User != null && auth.User.Policy?.IsAdministrator == true)
+                          || (auth.User == null && auth.UserId <= 0 && !string.IsNullOrWhiteSpace(auth.Token));
+            var effectiveUserId = request?.UserId ?? string.Empty;
+
+            if (!isAdmin)
+            {
+                if (auth.User == null)
+                {
+                    throw new SecurityException("无权访问用户推荐。");
+                }
+
+                var callerUid = DailyPicksService.NormalizeUserId(auth.User.Id.ToString("N"));
+                var reqUid = DailyPicksService.NormalizeUserId(request?.UserId);
+                if (!string.IsNullOrEmpty(reqUid) && !string.Equals(reqUid, callerUid, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new SecurityException("无权访问其他用户的个人推荐。");
+                }
+
+                effectiveUserId = callerUid;
+            }
+
+            return _service.GetUserPicks(request?.RuleId, effectiveUserId, isAdmin);
         }
 
         public Task<object> Post(RunDailyPicksRequest request)
@@ -217,49 +253,107 @@ namespace Emby.DailyPicks.Api
 
         private async Task<object> TestExternalInternalAsync(TestExternalSignalsRequest request)
         {
+            var saved = Plugin.Instance?.Configuration?.External;
             var settings = new ExternalSignalsSettings
             {
                 WeatherEnabled = request?.WeatherEnabled ?? false,
                 WeatherLocationName = request?.WeatherLocationName ?? string.Empty,
                 WeatherLatitude = request?.WeatherLatitude ?? string.Empty,
                 WeatherLongitude = request?.WeatherLongitude ?? string.Empty,
-                TmdbApiKey = request?.TmdbApiKey ?? string.Empty,
+                TmdbApiKey = request != null && request.TmdbApiKey != null ? request.TmdbApiKey : (saved?.TmdbApiKey ?? string.Empty),
+                EnableTheatricalLinks = request?.EnableTheatricalLinks ?? true,
+                WatchlistRssUrls = request?.WatchlistRssUrls ?? string.Empty,
             };
-            return await _service.TestExternalSignalsAsync(settings, CancellationToken.None).ConfigureAwait(false);
+
+            using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
+            {
+                try
+                {
+                    return await _service.TestExternalSignalsAsync(settings, cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return new ExternalSignalsTestResult
+                    {
+                        WeatherConfigured = settings.WeatherEnabled,
+                        WeatherError = settings.WeatherEnabled ? "检测超时" : string.Empty,
+                        TmdbConfigured = !string.IsNullOrWhiteSpace(settings.TmdbApiKey),
+                        TmdbError = !string.IsNullOrWhiteSpace(settings.TmdbApiKey) ? "检测超时" : string.Empty,
+                    };
+                }
+            }
         }
 
         private async Task<object> TestLlmInternalAsync(TestLlmRequest request)
         {
+            var saved = Plugin.Instance?.Configuration?.Llm;
+            var targetUrl = request?.ApiBaseUrl ?? string.Empty;
+            var apiKey = request?.ApiKey;
+            if (apiKey == null && SameOrigin(targetUrl, saved?.ApiBaseUrl))
+            {
+                apiKey = saved?.ApiKey ?? string.Empty;
+            }
+
             var settings = new LlmSettings
             {
                 Enabled = true,
-                ApiBaseUrl = request?.ApiBaseUrl ?? string.Empty,
-                ApiKey = request?.ApiKey ?? string.Empty,
+                ApiBaseUrl = targetUrl,
+                ApiKey = apiKey ?? string.Empty,
                 Model = request?.Model ?? string.Empty,
                 ApiStyle = string.IsNullOrWhiteSpace(request?.ApiStyle) ? "auto" : request.ApiStyle,
-                TimeoutSeconds = request != null && request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 30,
+                TimeoutSeconds = Math.Max(10, Math.Min(30, request != null && request.TimeoutSeconds > 0 ? request.TimeoutSeconds : 25)),
             };
-            var res = await _service.TestLlmAsync(settings, CancellationToken.None).ConfigureAwait(false);
-            return new TestLlmResponse
+
+            using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
             {
-                Success = res.Success,
-                EndpointUsed = res.EndpointUsed,
-                Reply = res.Content,
-                Error = res.Error,
-            };
+                try
+                {
+                    var res = await _service.TestLlmAsync(settings, cts.Token).ConfigureAwait(false);
+                    return new TestLlmResponse
+                    {
+                        Success = res.Success,
+                        EndpointUsed = res.EndpointUsed,
+                        Reply = res.Content,
+                        Error = res.Error,
+                    };
+                }
+                catch (OperationCanceledException)
+                {
+                    return new TestLlmResponse { Success = false, Error = "LLM 连通性测试超时" };
+                }
+            }
+        }
+
+        private static bool SameOrigin(string urlA, string urlB)
+        {
+            if (string.IsNullOrWhiteSpace(urlA) || string.IsNullOrWhiteSpace(urlB)) return false;
+            if (!Uri.TryCreate(urlA.Trim(), UriKind.Absolute, out var a) ||
+                !Uri.TryCreate(urlB.Trim(), UriKind.Absolute, out var b))
+            {
+                return false;
+            }
+
+            return string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase) &&
+                   a.Port == b.Port;
         }
 
         private async Task<object> RunInternalAsync(RunDailyPicksRequest request)
         {
-            var results = await _service.RunRulesAsync(
-                request?.RuleId,
-                request?.ForceRotate ?? false,
-                CancellationToken.None).ConfigureAwait(false);
-
-            return new RunDailyPicksResponse
+            using (var cts = new CancellationTokenSource(TimeSpan.FromMinutes(10)))
             {
-                Results = results,
-            };
+                var results = await _service.RunRulesAsync(
+                    request?.RuleId,
+                    request?.ForceRotate ?? false,
+                    cts.Token,
+                    progress: null,
+                    lockTimeout: TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+                return new RunDailyPicksResponse
+                {
+                    Results = results,
+                };
+            }
         }
     }
 }
