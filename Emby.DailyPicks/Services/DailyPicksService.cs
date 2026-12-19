@@ -12,6 +12,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Querying;
@@ -72,11 +73,40 @@ namespace Emby.DailyPicks.Services
             "chi", "zho", "cmn", "yue", "zh", "zh-cn", "zh-tw", "zh-hk", "zh-hans", "zh-hant", "chs", "cht",
         };
 
+        private static readonly Regex ActivityPlaybackCnRe =
+            new Regex(@"^(?<user>.+?)\s+在\s+.+?\s+上(?:开始播放|停止播放|正在播放|已完成播放|已停止播放)\s+(?<title>.+)$", RegexOptions.Compiled);
+
+        private static readonly Regex ActivityPlaybackEnRe =
+            new Regex(@"^(?<user>.+?)\s+(?:is playing|has finished playing|has stopped playing)\s+(?<title>.+)\s+on\s+.+$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex TitleNoiseRe =
+            new Regex(@"[\s\p{P}\p{S}]+", RegexOptions.Compiled);
+
+        private sealed class ActivityPlaybackIndex
+        {
+            public DateTime WindowStartUtc { get; set; }
+            public Dictionary<string, HashSet<string>> TitlesByUserId { get; } = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, HashSet<long>> ItemIdsByUserId { get; } = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+
+            public bool HasRealPlayback(string uidStr, long itemInternalId, string name, string originalTitle)
+            {
+                if (ItemIdsByUserId.TryGetValue(uidStr, out var ids) && ids.Contains(itemInternalId)) return true;
+                if (!TitlesByUserId.TryGetValue(uidStr, out var titles) || titles.Count == 0) return false;
+                var n1 = NormalizePlaybackTitle(name);
+                if (!string.IsNullOrEmpty(n1) && titles.Contains(n1)) return true;
+                var n2 = NormalizePlaybackTitle(originalTitle);
+                if (!string.IsNullOrEmpty(n2) && titles.Contains(n2)) return true;
+                return false;
+            }
+        }
+
         private sealed class BatchRunCache
         {
             public HashSet<string> BirthdayPersonNames;
             public Dictionary<long, (string Key, string Name, int Order)> FranchiseByItemId;
             public Dictionary<long, int> SeriesEpisodeCountById = new Dictionary<long, int>();
+            public bool ActivityPlaybackLoaded;
+            public ActivityPlaybackIndex ActivityPlayback;
         }
 
         private readonly ILibraryManager _libraryManager;
@@ -86,6 +116,7 @@ namespace Emby.DailyPicks.Services
         private readonly IUserDataManager _userDataManager;
         private readonly IJsonSerializer _jsonSerializer;
         private readonly ILogger _logger;
+        private readonly IActivityManager _activityManager;
 
         public DailyPicksService(
             ILibraryManager libraryManager,
@@ -94,7 +125,8 @@ namespace Emby.DailyPicks.Services
             IUserManager userManager,
             IUserDataManager userDataManager,
             IJsonSerializer jsonSerializer,
-            ILogManager logManager)
+            ILogManager logManager,
+            IActivityManager activityManager = null)
         {
             _libraryManager = libraryManager;
             _collectionManager = collectionManager;
@@ -103,6 +135,193 @@ namespace Emby.DailyPicks.Services
             _userDataManager = userDataManager;
             _jsonSerializer = jsonSerializer;
             _logger = logManager.GetLogger(nameof(DailyPicksService));
+            _activityManager = activityManager;
+        }
+
+        internal static string NormalizePlaybackTitle(string title)
+        {
+            if (string.IsNullOrWhiteSpace(title)) return string.Empty;
+            return TitleNoiseRe.Replace(title.Trim(), string.Empty).ToLowerInvariant();
+        }
+
+        internal static bool TryParseActivityPlayback(string entryType, string entryName, out string userName, out string rawTitle)
+        {
+            userName = string.Empty;
+            rawTitle = string.Empty;
+            if (!string.Equals(entryType, "VideoPlayback", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(entryType, "VideoPlaybackStopped", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var text = (entryName ?? string.Empty).Trim();
+            if (text.Length == 0) return false;
+            var m = ActivityPlaybackCnRe.Match(text);
+            if (!m.Success) m = ActivityPlaybackEnRe.Match(text);
+            if (!m.Success) return false;
+
+            userName = m.Groups["user"].Value.Trim();
+            rawTitle = m.Groups["title"].Value.Trim();
+            return userName.Length > 0 && rawTitle.Length > 0;
+        }
+
+        private ActivityPlaybackIndex LoadRecentRealPlaybackIndex(User[] users, DateTime nowUtc, BatchRunCache batchCache)
+        {
+            if (batchCache != null && batchCache.ActivityPlaybackLoaded)
+            {
+                return batchCache.ActivityPlayback;
+            }
+
+            ActivityPlaybackIndex result = null;
+            if (_activityManager != null && users != null && users.Length > 0)
+            {
+                try
+                {
+                    var uidByInternalId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    var uidByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var u in users)
+                    {
+                        if (u == null) continue;
+                        var uidStr = NormalizeUserId(u.Id.ToString("N"));
+                        uidByInternalId[u.InternalId.ToString(CultureInfo.InvariantCulture)] = uidStr;
+                        uidByInternalId[uidStr] = uidStr;
+                        if (!string.IsNullOrWhiteSpace(u.Name))
+                        {
+                            uidByName[u.Name.Trim()] = uidStr;
+                        }
+                    }
+
+                    var minDateUtc = nowUtc.AddDays(-120);
+                    var minOffset = new DateTimeOffset(DateTime.SpecifyKind(minDateUtc, DateTimeKind.Utc));
+                    var index = new ActivityPlaybackIndex();
+                    var episodeSeriesCache = new Dictionary<long, long>();
+                    var foundAnyPlayback = false;
+                    DateTime? oldestSeenUtc = null;
+                    const int pageSize = 500;
+                    const int maxPages = 20;
+
+                    for (var page = 0; page < maxPages; page++)
+                    {
+                        var query = _activityManager.GetActivityLogEntries(minOffset, true, page * pageSize, pageSize);
+                        var batch = query?.Items;
+                        if (batch == null || batch.Length == 0)
+                        {
+                            break;
+                        }
+
+                        foreach (var entry in batch)
+                        {
+                            if (entry == null) continue;
+                            var entryUtc = entry.Date.UtcDateTime;
+                            if (!oldestSeenUtc.HasValue || entryUtc < oldestSeenUtc.Value) oldestSeenUtc = entryUtc;
+
+                            if (!string.Equals(entry.Type, "VideoPlayback", StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(entry.Type, "VideoPlaybackStopped", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            var parsedNameOk = TryParseActivityPlayback(entry.Type, entry.Name, out var parsedUser, out var rawTitle);
+
+                            // 优先用结构化 UserId 定位用户，解析失败再回退日志文本用户名（不因非中英语言丢弃结构化字段）
+                            string uidStr = null;
+                            if (!string.IsNullOrWhiteSpace(entry.UserId))
+                            {
+                                var rawUid = entry.UserId.Trim();
+                                if (!uidByInternalId.TryGetValue(rawUid, out uidStr))
+                                {
+                                    uidByInternalId.TryGetValue(NormalizeUserId(rawUid), out uidStr);
+                                }
+                            }
+                            if (string.IsNullOrEmpty(uidStr) && parsedNameOk && !string.IsNullOrWhiteSpace(parsedUser))
+                            {
+                                uidByName.TryGetValue(parsedUser, out uidStr);
+                            }
+                            if (string.IsNullOrEmpty(uidStr)) continue;
+
+                            if (!string.IsNullOrWhiteSpace(entry.ItemId) &&
+                                long.TryParse(entry.ItemId.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedItemId) &&
+                                parsedItemId > 0)
+                            {
+                                foundAnyPlayback = true;
+                                if (!index.ItemIdsByUserId.TryGetValue(uidStr, out var idSet))
+                                {
+                                    idSet = new HashSet<long>();
+                                    index.ItemIdsByUserId[uidStr] = idSet;
+                                }
+                                idSet.Add(parsedItemId);
+
+                                // 剧集播放日志的 ItemId 往往是 Episode ID，反查并缓存其所属 SeriesId 以便精准命中 Series
+                                if (!episodeSeriesCache.TryGetValue(parsedItemId, out var seriesId))
+                                {
+                                    seriesId = 0;
+                                    try
+                                    {
+                                        if (_libraryManager.GetItemById(parsedItemId) is Episode ep && ep.SeriesId > 0)
+                                        {
+                                            seriesId = ep.SeriesId;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        // ignore single item lookup error
+                                    }
+                                    episodeSeriesCache[parsedItemId] = seriesId;
+                                }
+                                if (seriesId > 0) idSet.Add(seriesId);
+                            }
+
+                            if (parsedNameOk && !string.IsNullOrEmpty(rawTitle))
+                            {
+                                foundAnyPlayback = true;
+                                if (!index.TitlesByUserId.TryGetValue(uidStr, out var titleSet))
+                                {
+                                    titleSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                    index.TitlesByUserId[uidStr] = titleSet;
+                                }
+                                var normFull = NormalizePlaybackTitle(rawTitle);
+                                if (!string.IsNullOrEmpty(normFull)) titleSet.Add(normFull);
+                                // 记录全部 " - " 前缀，兼容含连字符的剧名（如「星际迷航 - 发现号 - 第1集」）
+                                var searchStart = 0;
+                                while (searchStart < rawTitle.Length)
+                                {
+                                    var dashIdx = rawTitle.IndexOf(" - ", searchStart, StringComparison.Ordinal);
+                                    if (dashIdx <= 0) break;
+                                    var normPrefix = NormalizePlaybackTitle(rawTitle.Substring(0, dashIdx));
+                                    if (!string.IsNullOrEmpty(normPrefix)) titleSet.Add(normPrefix);
+                                    searchStart = dashIdx + 3;
+                                }
+                            }
+                        }
+
+                        var fetched = page * pageSize + batch.Length;
+                        if (batch.Length < pageSize || (query.TotalRecordCount > 0 && fetched >= query.TotalRecordCount))
+                        {
+                            break;
+                        }
+                    }
+
+                    if (foundAnyPlayback)
+                    {
+                        // 无论是否翻完分页，窗口起点均不早于实际日志最早时间（防日志保留不足 120 天时误伤更早的真实观影）
+                        index.WindowStartUtc = oldestSeenUtc.HasValue && oldestSeenUtc.Value > minDateUtc
+                            ? oldestSeenUtc.Value
+                            : minDateUtc;
+                        result = index;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn("[DailyPicks] Failed to load Emby ActivityLog for manual-mark distinction: {0}", ex.Message);
+                }
+            }
+
+            if (batchCache != null)
+            {
+                batchCache.ActivityPlaybackLoaded = true;
+                batchCache.ActivityPlayback = result;
+            }
+            return result;
         }
 
         private HistoryStore CreateHistoryStore()
@@ -838,6 +1057,7 @@ namespace Emby.DailyPicks.Services
             foreach (var c in eligibleCandidates) contextById[c.InternalId] = c;
 
             var users = _userManager.GetUserList(new UserQuery()) ?? Array.Empty<User>();
+            var playbackIndex = LoadRecentRealPlaybackIndex(users, nowUtc, batchCache);
             var includeTypes = GetIncludeTypesForRule(rule);
             var includesSeries = includeTypes.Any(t => string.Equals(t, "Series", StringComparison.OrdinalIgnoreCase)) &&
                                  eligibleCandidates.Any(c => string.Equals(c.MediaType, "Series", StringComparison.OrdinalIgnoreCase));
@@ -908,6 +1128,13 @@ namespace Emby.DailyPicks.Services
 
                         if (!isPositive && !isAbandoned) continue;
 
+                        var lastPlayedUtc = ud.LastPlayedDate?.UtcDateTime;
+                        var isManualMarked = ud.Played
+                            && lastPlayedUtc.HasValue
+                            && playbackIndex != null
+                            && lastPlayedUtc.Value >= playbackIndex.WindowStartUtc
+                            && !playbackIndex.HasRealPlayback(uidStr, it.InternalId, it.Name, it.OriginalTitle);
+
                         interactions.Add(new UserInteraction
                         {
                             UserId = uidStr,
@@ -916,7 +1143,8 @@ namespace Emby.DailyPicks.Services
                             Played = ud.Played,
                             PlayCount = ud.PlayCount,
                             IsAbandoned = isAbandoned,
-                            LastPlayedDateUtc = ud.LastPlayedDate?.UtcDateTime,
+                            IsManualMarked = isManualMarked,
+                            LastPlayedDateUtc = lastPlayedUtc,
                         });
 
                         if (!contextById.ContainsKey(it.InternalId))
@@ -1550,6 +1778,7 @@ namespace Emby.DailyPicks.Services
             return interactions
                 .Where(x => x != null
                             && x.Played
+                            && !x.IsManualMarked
                             && x.LastPlayedDateUtc.HasValue
                             && x.LastPlayedDateUtc.Value >= cutoff
                             && byId.ContainsKey(x.ItemInternalId)
@@ -1619,7 +1848,10 @@ namespace Emby.DailyPicks.Services
                 var xUid = NormalizeUserId(x.UserId);
                 if (filterCouple && !coupleUids.Contains(xUid)) continue;
                 if (singleUser && !string.Equals(xUid, normProfile, StringComparison.OrdinalIgnoreCase)) continue;
-                var w = (x.IsFavorite ? 5.0 : 0.0) + (x.PlayCount >= 2 ? 3.0 : (x.Played ? 1.5 : 0.0));
+                var watchW = x.IsManualMarked
+                    ? ((x.Played || x.PlayCount > 0) ? 0.45 : 0.0)
+                    : (x.PlayCount >= 2 ? 3.0 : (x.Played ? 1.5 : 0.0));
+                var w = (x.IsFavorite ? 5.0 : 0.0) + watchW;
                 if (w > 0)
                 {
                     itemWeight[x.ItemInternalId] = itemWeight.TryGetValue(x.ItemInternalId, out var cur) ? cur + w : w;

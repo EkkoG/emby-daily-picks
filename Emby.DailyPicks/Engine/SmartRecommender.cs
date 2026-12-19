@@ -15,6 +15,7 @@ namespace Emby.DailyPicks.Engine
         public bool Played { get; set; }
         public int PlayCount { get; set; }
         public bool IsAbandoned { get; set; }
+        public bool IsManualMarked { get; set; }
         public DateTime? LastPlayedDateUtc { get; set; }
     }
 
@@ -213,6 +214,7 @@ namespace Emby.DailyPicks.Engine
                     Played = x.Played,
                     PlayCount = x.PlayCount,
                     IsAbandoned = x.IsAbandoned,
+                    IsManualMarked = x.IsManualMarked,
                     LastPlayedDateUtc = x.LastPlayedDateUtc,
                 })
                 .ToList();
@@ -357,7 +359,7 @@ namespace Emby.DailyPicks.Engine
                     fs.Add(x.UserId);
                 }
 
-                if (rich && x.LastPlayedDateUtc.HasValue && x.LastPlayedDateUtc.Value >= buzzCutoff && x.LastPlayedDateUtc.Value <= nowUtc.AddDays(1))
+                if (rich && !x.IsManualMarked && x.LastPlayedDateUtc.HasValue && x.LastPlayedDateUtc.Value >= buzzCutoff && x.LastPlayedDateUtc.Value <= nowUtc.AddDays(1))
                 {
                     if (targetUids.Count == 0 || !targetUids.Contains(x.UserId))
                     {
@@ -1366,6 +1368,13 @@ namespace Emby.DailyPicks.Engine
 
         private static double InteractionWeight(UserInteraction x, DateTime nowUtc)
         {
+            if (x.IsManualMarked)
+            {
+                // 手动标记已看（无真实 Emby 播放记录）：保留收藏权重与低权重历史口味，但不给近因高衰减峰值
+                if (x.IsFavorite) return 5.0 * 0.85;
+                return (x.Played || x.PlayCount > 0) ? 0.55 : 0.0;
+            }
+
             var w = 0.0;
             if (x.IsFavorite) w += 5.0;
             if (x.PlayCount >= 2) w += 3.2;
@@ -1512,7 +1521,7 @@ namespace Emby.DailyPicks.Engine
 
             foreach (var x in positive)
             {
-                if (!x.Played || !x.LastPlayedDateUtc.HasValue || x.LastPlayedDateUtc.Value < cutoff) continue;
+                if (!x.Played || x.IsManualMarked || !x.LastPlayedDateUtc.HasValue || x.LastPlayedDateUtc.Value < cutoff) continue;
                 if (filterUsers && !targetUserIds.Contains(x.UserId)) continue;
                 if (!vectors.ContainsKey(x.ItemInternalId)) continue;
                 var ageDays = Math.Max(0.0, (nowUtc - x.LastPlayedDateUtc.Value).TotalDays);
@@ -1551,7 +1560,7 @@ namespace Emby.DailyPicks.Engine
 
             foreach (var x in positive)
             {
-                if (!x.LastPlayedDateUtc.HasValue) continue;
+                if (x.IsManualMarked || !x.LastPlayedDateUtc.HasValue) continue;
                 var lpLocal = x.LastPlayedDateUtc.Value.ToLocalTime();
                 if (lpLocal.Year >= todayLocal.Year) continue;
                 if (filterUsers && !targetUserIds.Contains(x.UserId)) continue;
@@ -1774,7 +1783,7 @@ namespace Emby.DailyPicks.Engine
         {
             var cutoff = nowUtc.AddDays(-7);
             var recent = targetInteractions
-                .Where(x => x.Played && x.LastPlayedDateUtc.HasValue && x.LastPlayedDateUtc.Value >= cutoff && allItemsById.ContainsKey(x.ItemInternalId))
+                .Where(x => x.Played && !x.IsManualMarked && x.LastPlayedDateUtc.HasValue && x.LastPlayedDateUtc.Value >= cutoff && allItemsById.ContainsKey(x.ItemInternalId))
                 .OrderByDescending(x => x.LastPlayedDateUtc.Value)
                 .Take(3)
                 .ToList();
@@ -1794,7 +1803,7 @@ namespace Emby.DailyPicks.Engine
             var runtimes = new List<int>();
             foreach (var x in targetInteractions)
             {
-                if (!x.Played || !x.LastPlayedDateUtc.HasValue) continue;
+                if (!x.Played || x.IsManualMarked || !x.LastPlayedDateUtc.HasValue) continue;
                 var dow = x.LastPlayedDateUtc.Value.ToLocalTime().DayOfWeek;
                 var watchWasWeekend = dow == DayOfWeek.Friday || dow == DayOfWeek.Saturday || dow == DayOfWeek.Sunday;
                 if (watchWasWeekend != isWeekend) continue;

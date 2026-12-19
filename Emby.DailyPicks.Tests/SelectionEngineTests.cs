@@ -1218,5 +1218,129 @@ namespace Emby.DailyPicks.Tests
             Assert.Equal(11, res.Selected[0].InternalId);
             Assert.Contains(res.Selected[0].SignalHits, s => s.Code == "auto_discovered" && s.Label == "智能淘片新入库(5人常看《仙逆》关联高分)");
         }
+
+        [Fact]
+        public void ManualMarkedWatch_DistinguishedViaActivityLog_ExcludedFromPostBingeAndLowerWeight()
+        {
+            // 1. Verify CN & EN Emby ActivityLog parser
+            Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "VideoPlaybackStopped",
+                "ciel 在 iPad 上停止播放 武林外传 - 邢捕头勇破杀鸡案",
+                out var cnUser,
+                out var cnTitle));
+            Assert.Equal("ciel", cnUser);
+            Assert.Equal("武林外传 - 邢捕头勇破杀鸡案", cnTitle);
+
+            Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "VideoPlayback",
+                "Alice is playing Murder on the Orient Express on Apple TV",
+                out var enUser,
+                out var enTitle));
+            Assert.Equal("Alice", enUser);
+            Assert.Equal("Murder on the Orient Express", enTitle);
+
+            Assert.False(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "AuthenticationSucceeded",
+                "ciel 已在 Emby 上被验证",
+                out _,
+                out _));
+
+            // 2. Verify BOTH directions with identical seed to prove IsManualMarked truly flows through SelectSmart:
+            //    whichever genre was genuinely watched beats the manually-marked one (and manual-marked never emits post_binge).
+            var now = new DateTime(2026, 12, 19, 14, 0, 0, DateTimeKind.Utc);
+            var itemA = new CandidateItem
+            {
+                InternalId = 100,
+                Name = "科幻代表作",
+                MediaType = "Movie",
+                CommunityRating = 8.5,
+                VoteCount = 2000,
+                ProductionYear = 2024,
+                DateCreatedUtc = now.AddDays(-60),
+                Genres = new List<string> { "科幻", "硬科幻" },
+                IsPlayed = true,
+            };
+            var itemB = new CandidateItem
+            {
+                InternalId = 101,
+                Name = "爱在午夜降临前",
+                MediaType = "Movie",
+                CommunityRating = 8.5,
+                VoteCount = 2000,
+                ProductionYear = 2013,
+                DateCreatedUtc = now.AddDays(-60),
+                Genres = new List<string> { "爱情", "话痨文艺" },
+                IsPlayed = true,
+            };
+            var scifiCand = new CandidateItem
+            {
+                InternalId = 201,
+                Name = "库内未看科幻片",
+                MediaType = "Movie",
+                CommunityRating = 8.0,
+                VoteCount = 1500,
+                ProductionYear = 2023,
+                DateCreatedUtc = now.AddDays(-40),
+                Genres = new List<string> { "科幻", "硬科幻" },
+            };
+            var romanceCand = new CandidateItem
+            {
+                InternalId = 202,
+                Name = "库内未看爱情片",
+                MediaType = "Movie",
+                CommunityRating = 8.0,
+                VoteCount = 1500,
+                ProductionYear = 2023,
+                DateCreatedUtc = now.AddDays(-40),
+                Genres = new List<string> { "爱情", "话痨文艺" },
+            };
+
+            var rule = new PickRule
+            {
+                Name = "为你推荐",
+                SelectionMode = "SmartTaste",
+                ProfileUserId = "u1",
+                ExcludePlayedForUserId = "u1",
+                Count = 1,
+                CooldownDays = 0,
+                EnableRichDimensions = true,
+            };
+
+            // Case A: Sci-fi real watched 2d ago, Romance manual marked 10m ago -> Sci-fi (201) wins
+            var resA = SelectionEngine.SelectDailyItems(
+                rule,
+                new List<CandidateItem> { itemB, scifiCand, romanceCand },
+                existingHistory: null,
+                todayLocal: now.Date,
+                forceRotate: true,
+                customSeed: 7,
+                interactions: new List<UserInteraction>
+                {
+                    new UserInteraction { UserId = "u1", ItemInternalId = 100, Played = true, PlayCount = 1, IsManualMarked = false, LastPlayedDateUtc = now.AddDays(-2) },
+                    new UserInteraction { UserId = "u1", ItemInternalId = 101, Played = true, PlayCount = 1, IsManualMarked = true, LastPlayedDateUtc = now.AddMinutes(-10) },
+                },
+                profileContextItems: new List<CandidateItem> { itemA, itemB, scifiCand, romanceCand },
+                nowUtcOverride: now);
+            Assert.Single(resA.Selected);
+            Assert.Equal(201, resA.Selected[0].InternalId);
+
+            // Case B (swapped, SAME seed): Romance real watched 2d ago, Sci-fi manual marked 10m ago -> Romance (202) wins!
+            var resB = SelectionEngine.SelectDailyItems(
+                rule,
+                new List<CandidateItem> { itemA, scifiCand, romanceCand },
+                existingHistory: null,
+                todayLocal: now.Date,
+                forceRotate: true,
+                customSeed: 7,
+                interactions: new List<UserInteraction>
+                {
+                    new UserInteraction { UserId = "u1", ItemInternalId = 100, Played = true, PlayCount = 1, IsManualMarked = true, LastPlayedDateUtc = now.AddMinutes(-10) },
+                    new UserInteraction { UserId = "u1", ItemInternalId = 101, Played = true, PlayCount = 1, IsManualMarked = false, LastPlayedDateUtc = now.AddDays(-2) },
+                },
+                profileContextItems: new List<CandidateItem> { itemA, itemB, scifiCand, romanceCand },
+                nowUtcOverride: now);
+            Assert.Single(resB.Selected);
+            Assert.Equal(202, resB.Selected[0].InternalId);
+        }
     }
 }
