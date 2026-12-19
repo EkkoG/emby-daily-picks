@@ -1133,5 +1133,78 @@ namespace Emby.DailyPicks.Tests
             Assert.True(fBacklog > 0.90 && fBacklog <= 1.0);
             Assert.True(fOld >= 0.20 && fOld < fBacklog);
         }
+
+        [Fact]
+        public void EmbyNative_DiscoveryBoostTag_ExemptsFreshPenaltyAndSurfacesInSmartTaste()
+        {
+            var now = new DateTime(2026, 12, 19, 12, 0, 0, DateTimeKind.Utc);
+            var userDownload = new CandidateItem
+            {
+                InternalId = 10,
+                Name = "用户自下新片",
+                MediaType = "Movie",
+                CommunityRating = 8.0,
+                VoteCount = 1500,
+                ProductionYear = 2025,
+                DateCreatedUtc = now.AddDays(-1),
+                Genres = new List<string> { "剧情" },
+                Tags = new List<string>(),
+            };
+            var autoDiscovered = new CandidateItem
+            {
+                InternalId = 11,
+                Name = "智能淘片新入库",
+                MediaType = "Movie",
+                CommunityRating = 8.0,
+                VoteCount = 1500,
+                ProductionYear = 2025,
+                DateCreatedUtc = now.AddDays(-1),
+                Genres = new List<string> { "剧情" },
+                Tags = new List<string> { "智能淘片" },
+            };
+            var expiredAutoDiscovered = new CandidateItem
+            {
+                InternalId = 12,
+                Name = "超过14天的旧淘片",
+                MediaType = "Movie",
+                CommunityRating = 8.0,
+                VoteCount = 1500,
+                ProductionYear = 2025,
+                DateCreatedUtc = now.AddDays(-20),
+                Genres = new List<string> { "剧情" },
+                Tags = new List<string> { "智能淘片" },
+            };
+
+            Assert.Equal(0.32, SmartRecommender.ComputeEmbyBacklogFreshness(userDownload, now, "智能淘片"), 3);
+            Assert.Equal(1.0, SmartRecommender.ComputeEmbyBacklogFreshness(autoDiscovered, now, "智能淘片"), 3);
+            // Multi-season Series / old-mtime PT files carrying the active tag still get 1.0 until the tagger removes it
+            Assert.Equal(1.0, SmartRecommender.ComputeEmbyBacklogFreshness(expiredAutoDiscovered, now, "智能淘片"), 3);
+            // Disabled when tag is empty
+            Assert.Equal(0.32, SmartRecommender.ComputeEmbyBacklogFreshness(autoDiscovered, now, string.Empty), 3);
+
+            // End-to-end SmartTaste selection surfaces auto-discovered tagged item with "auto_discovered" signal
+            var rule = new PickRule
+            {
+                Name = "今日推荐",
+                SelectionMode = "SmartTaste",
+                Count = 1,
+                CooldownDays = 0,
+                EnableRichDimensions = true,
+            };
+            var ext = new ExternalContextInfo { DiscoveryBoostTag = "智能淘片" };
+            var res = SelectionEngine.SelectDailyItems(
+                rule,
+                new List<CandidateItem> { userDownload, autoDiscovered },
+                existingHistory: null,
+                todayLocal: now.Date,
+                forceRotate: true,
+                customSeed: 42,
+                externalContext: ext,
+                nowUtcOverride: now);
+
+            Assert.Single(res.Selected);
+            Assert.Equal(11, res.Selected[0].InternalId);
+            Assert.Contains(res.Selected[0].SignalHits, s => s.Code == "auto_discovered");
+        }
     }
 }

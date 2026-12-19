@@ -53,6 +53,7 @@ namespace Emby.DailyPicks.Engine
         public WatchlistContextInfo Watchlist { get; set; }
         public Dictionary<long, float[]> ItemEmbeddings { get; set; }
         public float[] CuratorPromptEmbedding { get; set; }
+        public string DiscoveryBoostTag { get; set; } = string.Empty;
     }
 
     public class TfIdfCorpus

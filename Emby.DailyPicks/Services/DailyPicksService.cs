@@ -494,7 +494,19 @@ namespace Emby.DailyPicks.Services
                     externalContext.ItemEmbeddings = itemEmbs;
                     externalContext.CuratorPromptEmbedding = promptEmb;
                 }
+            }
 
+            // Always forward configured external auto-discovery boost tag (e.g. "智能淘片")
+            // regardless of whether rich web signals are enabled.
+            var discoveryBoostTag = config.External?.DiscoveryBoostTag?.Trim();
+            if (!string.IsNullOrEmpty(discoveryBoostTag))
+            {
+                if (externalContext == null) externalContext = new ExternalContextInfo();
+                externalContext.DiscoveryBoostTag = discoveryBoostTag;
+            }
+
+            if (rule.EnableRichDimensions && (isSmart || wantLlm || wantPerUser))
+            {
                 // Never mutate ProfileUserId catch-up annotations onto shared candidates (prevents cross-user leak into per-user slates!)
                 var singleProfileUid = NormalizeUserId(rule.ProfileUserId);
                 if (!string.IsNullOrEmpty(singleProfileUid) &&

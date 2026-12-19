@@ -496,13 +496,29 @@ namespace Emby.DailyPicks.Engine
                 var quality = Clamp01(normRating * 0.80 + boostBonus + avSpecBonus + (item.OverviewLength >= 30 ? 0.04 : 0.0));
 
                 // Emby-native backlog rescue curve:
-                // avoids duplicating Emby's own home "Latest" 0-7d shelf and peaks on 14-120d forgotten backlog
-                var freshness = ComputeEmbyBacklogFreshness(item, nowUtc);
+                // avoids duplicating Emby's own home "Latest" 0-7d shelf and peaks on 14-120d forgotten backlog,
+                // while trusting items tagged with DiscoveryBoostTag (e.g. "智能淘片") whose TTL is managed by the tagger
+                // (so multi-season next-season series and old-mtime PT files are never silently dropped).
+                var discoveryBoostTag = externalContext?.DiscoveryBoostTag;
+                var hasAutoDiscoveryTag = HasDiscoveryBoostTag(item, discoveryBoostTag);
+                var freshness = ComputeEmbyBacklogFreshness(item, nowUtc, discoveryBoostTag);
 
                 // Orthogonal signal accumulators
                 double contPos = 0.0, contNeg = 0.0;
                 double ctxPos = 0.0, ctxNeg = 0.0;
                 double discBonus = 0.0;
+                if (hasAutoDiscoveryTag && !targetPlayedIds.Contains(item.InternalId))
+                {
+                    ctxPos += 0.16;
+                    discBonus += 0.16;
+                    item.SignalHits.Add(new SignalHit
+                    {
+                        Code = "auto_discovered",
+                        Family = SignalFamily.Discovery,
+                        Delta = 0.16,
+                        Label = "智能淘片新入库",
+                    });
+                }
                 var isPaletteCleanser = false;
                 var isRuntimeBudget = false;
                 var isDivergenceSlot = false;
@@ -1079,15 +1095,29 @@ namespace Emby.DailyPicks.Engine
         private static readonly Dictionary<string, double> EmptyVec =
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
 
+        internal static bool HasDiscoveryBoostTag(CandidateItem item, string discoveryBoostTag)
+        {
+            if (item == null || string.IsNullOrWhiteSpace(discoveryBoostTag) || item.Tags == null || item.Tags.Count == 0)
+            {
+                return false;
+            }
+
+            var target = discoveryBoostTag.Trim();
+            return item.Tags.Any(t => !string.IsNullOrWhiteSpace(t) && string.Equals(t.Trim(), target, StringComparison.OrdinalIgnoreCase));
+        }
+
         /// <summary>
         /// Emby-native backlog freshness curve:
-        /// - 0..7d newly downloaded items get 0.32 so Daily Picks does not duplicate Emby's own "Latest" shelf.
+        /// - 0..7d newly downloaded items get 0.32 so Daily Picks does not duplicate Emby's own "Latest" shelf
+        ///   (EXCEPT items carrying the configured DiscoveryBoostTag within 14d, which receive 1.0).
         /// - 7..14d ramps smoothly from 0.32 to 1.0.
         /// - 14..120d peaks at 1.0..0.85 to rescue forgotten hoarded items that slipped off "Latest".
         /// - &gt;120d decays smoothly while handing off unwatched gems to DustyGem.
         /// </summary>
-        internal static double ComputeEmbyBacklogFreshness(CandidateItem item, DateTime nowUtc)
+        internal static double ComputeEmbyBacklogFreshness(CandidateItem item, DateTime nowUtc, string discoveryBoostTag = null)
         {
+            var hasDiscoveryTag = HasDiscoveryBoostTag(item, discoveryBoostTag);
+            if (hasDiscoveryTag) return 1.0;
             if (item == null || !item.DateCreatedUtc.HasValue) return 0.25;
             var ageDays = Math.Max(0.0, (nowUtc - item.DateCreatedUtc.Value).TotalDays);
             if (ageDays <= 7.0) return 0.32;

@@ -59,6 +59,14 @@ namespace Emby.DailyPicks.Configuration
         /// to boost unwatched watchlist items already sitting in the local library.
         /// </summary>
         public string WatchlistRssUrls { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Optional Emby tag written by external auto-discovery tools (e.g. MoviePilot SmartDiscover).
+        /// Newly added items (within 14 days) carrying this tag bypass the 0-7d "Latest" shelf penalty
+        /// and receive a Discovery boost so users immediately see auto-acquired picks in Daily Picks.
+        /// Leave empty to disable.
+        /// </summary>
+        public string DiscoveryBoostTag { get; set; } = "智能淘片";
     }
 
     public class LlmSettings

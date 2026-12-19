@@ -128,6 +128,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (cfg.External.EnableImdbDataset == null) cfg.External.EnableImdbDataset = true;
             if (cfg.External.EnableTheatricalLinks == null) cfg.External.EnableTheatricalLinks = true;
             if (!cfg.External.WatchlistRssUrls) cfg.External.WatchlistRssUrls = '';
+            if (cfg.External.DiscoveryBoostTag == null) cfg.External.DiscoveryBoostTag = '智能淘片';
         }
 
         function showBanner(msg, isError) {
@@ -261,6 +262,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#extWeatherLon').value = ext.WeatherLongitude || '';
             view.querySelector('#extTmdbKey').value = ext.TmdbApiKey || '';
             view.querySelector('#extWatchlistRss').value = ext.WatchlistRssUrls || '';
+            view.querySelector('#extDiscoveryBoostTag').value = ext.DiscoveryBoostTag != null ? ext.DiscoveryBoostTag : '智能淘片';
 
             syncGlobalVisibility();
         }
@@ -288,7 +290,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 WeatherLatitude: (view.querySelector('#extWeatherLat').value || '').trim(),
                 WeatherLongitude: (view.querySelector('#extWeatherLon').value || '').trim(),
                 TmdbApiKey: (view.querySelector('#extTmdbKey').value || '').trim(),
-                WatchlistRssUrls: (view.querySelector('#extWatchlistRss').value || '').trim()
+                WatchlistRssUrls: (view.querySelector('#extWatchlistRss').value || '').trim(),
+                DiscoveryBoostTag: (view.querySelector('#extDiscoveryBoostTag').value || '').trim()
             });
         }
 
