@@ -1160,7 +1160,7 @@ namespace Emby.DailyPicks.Tests
                 ProductionYear = 2025,
                 DateCreatedUtc = now.AddDays(-1),
                 Genres = new List<string> { "剧情" },
-                Tags = new List<string> { "智能淘片" },
+                Tags = new List<string> { "智能淘片：5人常看《仙逆》关联高分" },
             };
             var expiredAutoDiscovered = new CandidateItem
             {
@@ -1175,6 +1175,18 @@ namespace Emby.DailyPicks.Tests
                 Tags = new List<string> { "智能淘片" },
             };
 
+            Assert.True(SmartRecommender.TryExtractDiscoveryBoost(autoDiscovered, "智能淘片", out var extractedReason));
+            Assert.Equal("5人常看《仙逆》关联高分", extractedReason);
+            Assert.True(SmartRecommender.TryExtractDiscoveryBoost(
+                new CandidateItem { Tags = new List<string> { "智能淘片:已追完前作第2季开播" } },
+                "智能淘片",
+                out var asciiReason));
+            Assert.Equal("已追完前作第2季开播", asciiReason);
+            Assert.False(SmartRecommender.TryExtractDiscoveryBoost(
+                new CandidateItem { Tags = new List<string> { "智能淘片加强版" } },
+                "智能淘片",
+                out _));
+
             Assert.Equal(0.32, SmartRecommender.ComputeEmbyBacklogFreshness(userDownload, now, "智能淘片"), 3);
             Assert.Equal(1.0, SmartRecommender.ComputeEmbyBacklogFreshness(autoDiscovered, now, "智能淘片"), 3);
             // Multi-season Series / old-mtime PT files carrying the active tag still get 1.0 until the tagger removes it
@@ -1182,7 +1194,7 @@ namespace Emby.DailyPicks.Tests
             // Disabled when tag is empty
             Assert.Equal(0.32, SmartRecommender.ComputeEmbyBacklogFreshness(autoDiscovered, now, string.Empty), 3);
 
-            // End-to-end SmartTaste selection surfaces auto-discovered tagged item with "auto_discovered" signal
+            // End-to-end SmartTaste selection surfaces auto-discovered tagged item with reason carried in SignalHit.Label
             var rule = new PickRule
             {
                 Name = "今日推荐",
@@ -1204,7 +1216,7 @@ namespace Emby.DailyPicks.Tests
 
             Assert.Single(res.Selected);
             Assert.Equal(11, res.Selected[0].InternalId);
-            Assert.Contains(res.Selected[0].SignalHits, s => s.Code == "auto_discovered");
+            Assert.Contains(res.Selected[0].SignalHits, s => s.Code == "auto_discovered" && s.Label == "智能淘片新入库(5人常看《仙逆》关联高分)");
         }
     }
 }

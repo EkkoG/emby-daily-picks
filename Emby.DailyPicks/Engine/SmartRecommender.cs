@@ -500,7 +500,7 @@ namespace Emby.DailyPicks.Engine
                 // while trusting items tagged with DiscoveryBoostTag (e.g. "智能淘片") whose TTL is managed by the tagger
                 // (so multi-season next-season series and old-mtime PT files are never silently dropped).
                 var discoveryBoostTag = externalContext?.DiscoveryBoostTag;
-                var hasAutoDiscoveryTag = HasDiscoveryBoostTag(item, discoveryBoostTag);
+                var hasAutoDiscoveryTag = TryExtractDiscoveryBoost(item, discoveryBoostTag, out var autoDiscoveryReason);
                 var freshness = ComputeEmbyBacklogFreshness(item, nowUtc, discoveryBoostTag);
 
                 // Orthogonal signal accumulators
@@ -511,12 +511,15 @@ namespace Emby.DailyPicks.Engine
                 {
                     ctxPos += 0.16;
                     discBonus += 0.16;
+                    var signalLabel = string.IsNullOrEmpty(autoDiscoveryReason)
+                        ? "智能淘片新入库"
+                        : $"智能淘片新入库({autoDiscoveryReason})";
                     item.SignalHits.Add(new SignalHit
                     {
                         Code = "auto_discovered",
                         Family = SignalFamily.Discovery,
                         Delta = 0.16,
-                        Label = "智能淘片新入库",
+                        Label = signalLabel,
                     });
                 }
                 var isPaletteCleanser = false;
@@ -1097,19 +1100,59 @@ namespace Emby.DailyPicks.Engine
 
         internal static bool HasDiscoveryBoostTag(CandidateItem item, string discoveryBoostTag)
         {
+            return TryExtractDiscoveryBoost(item, discoveryBoostTag, out _);
+        }
+
+        /// <summary>
+        /// Matches either an exact tag ("智能淘片") or a reason-bearing structured tag
+        /// ("智能淘片：5人常看《仙逆》关联高分" / "智能淘片:..."). Prefers a tag with a non-empty reason.
+        /// </summary>
+        internal static bool TryExtractDiscoveryBoost(CandidateItem item, string discoveryBoostTag, out string reason)
+        {
+            reason = string.Empty;
             if (item == null || string.IsNullOrWhiteSpace(discoveryBoostTag) || item.Tags == null || item.Tags.Count == 0)
             {
                 return false;
             }
 
-            var target = discoveryBoostTag.Trim();
-            return item.Tags.Any(t => !string.IsNullOrWhiteSpace(t) && string.Equals(t.Trim(), target, StringComparison.OrdinalIgnoreCase));
+            var prefix = discoveryBoostTag.Trim().TrimEnd('：', ':');
+            if (string.IsNullOrEmpty(prefix))
+            {
+                return false;
+            }
+
+            var matched = false;
+            foreach (var raw in item.Tags)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var t = raw.Trim();
+                if (string.Equals(t, prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched = true;
+                    continue;
+                }
+
+                if (t.Length > prefix.Length &&
+                    t.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                    (t[prefix.Length] == '：' || t[prefix.Length] == ':'))
+                {
+                    matched = true;
+                    var extracted = t.Substring(prefix.Length + 1).Trim();
+                    if (!string.IsNullOrEmpty(extracted))
+                    {
+                        reason = extracted.Length > 60 ? extracted.Substring(0, 60) : extracted;
+                        return true;
+                    }
+                }
+            }
+
+            return matched;
         }
 
         /// <summary>
         /// Emby-native backlog freshness curve:
-        /// - 0..7d newly downloaded items get 0.32 so Daily Picks does not duplicate Emby's own "Latest" shelf
-        ///   (EXCEPT items carrying the configured DiscoveryBoostTag within 14d, which receive 1.0).
+        /// - Items carrying the configured DiscoveryBoostTag (exact or "tag：reason") return 1.0 until the tagger removes it.
+        /// - 0..7d newly downloaded items get 0.32 so Daily Picks does not duplicate Emby's own "Latest" shelf.
         /// - 7..14d ramps smoothly from 0.32 to 1.0.
         /// - 14..120d peaks at 1.0..0.85 to rescue forgotten hoarded items that slipped off "Latest".
         /// - &gt;120d decays smoothly while handing off unwatched gems to DustyGem.
