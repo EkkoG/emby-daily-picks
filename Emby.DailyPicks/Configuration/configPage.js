@@ -20,6 +20,10 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             .filter(Boolean);
     }
 
+    function normUid(id) {
+        return String(id || '').trim().replace(/-/g, '').toLowerCase();
+    }
+
     function parseBoundedNumber(raw, fallback, min, max, isFloat) {
         var str = raw == null ? '' : String(raw).trim();
         if (str === '') return fallback;
@@ -126,6 +130,115 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (!cfg.External.WatchlistRssUrls) cfg.External.WatchlistRssUrls = '';
         }
 
+        function showBanner(msg, isError) {
+            var el = view.querySelector('#dpResultBanner');
+            if (!msg) {
+                el.style.display = 'none';
+                el.textContent = '';
+                el.classList.remove('dp-banner-err');
+                return;
+            }
+            el.textContent = msg;
+            el.classList.toggle('dp-banner-err', !!isError);
+            el.style.display = 'block';
+        }
+
+        function switchTab(tabName) {
+            var panelMap = {
+                rules: '#dpPanelRules',
+                llm: '#dpPanelLlm',
+                external: '#dpPanelExternal'
+            };
+            view.querySelectorAll('.dp-tab').forEach(function (t) {
+                t.classList.toggle('dp-tab-active', t.getAttribute('data-tab') === tabName);
+            });
+            Object.keys(panelMap).forEach(function (k) {
+                var p = view.querySelector(panelMap[k]);
+                if (p) p.classList.toggle('dp-panel-active', k === tabName);
+            });
+            showBanner('');
+        }
+
+        function showRulesListView() {
+            editingRuleId = null;
+            view.querySelector('#dpRuleEditorView').style.display = 'none';
+            view.querySelector('#dpRulesListView').style.display = 'block';
+        }
+
+        function showRuleEditorView() {
+            view.querySelector('#dpRulesListView').style.display = 'none';
+            view.querySelector('#dpRuleEditorView').style.display = 'block';
+            showBanner('');
+        }
+
+        function findRuleIndexById(id) {
+            if (!id) return -1;
+            var list = currentConfig.Rules || [];
+            for (var i = 0; i < list.length; i++) {
+                if (list[i] && list[i].Id === id) return i;
+            }
+            return -1;
+        }
+
+        function statusByRuleId(id) {
+            var list = serverStatus.RuleStatuses || [];
+            for (var i = 0; i < list.length; i++) {
+                if (list[i].RuleId === id) return list[i];
+            }
+            return null;
+        }
+
+        function libraryNameMap() {
+            var m = {};
+            (serverStatus.Libraries || []).forEach(function (l) {
+                m[String(l.Id)] = l.Name;
+            });
+            return m;
+        }
+
+        function syncGlobalVisibility() {
+            var llmOn = !!view.querySelector('#llmEnabled').checked;
+            view.querySelector('#llmDetailsWrap').style.display = llmOn ? 'block' : 'none';
+            view.querySelector('#btnTestLlm').style.display = llmOn ? '' : 'none';
+
+            var embOn = llmOn && !!view.querySelector('#llmEnableEmbeddings').checked;
+            view.querySelector('#llmEmbeddingModelWrap').style.display = embOn ? 'block' : 'none';
+
+            var weatherOn = !!view.querySelector('#extWeatherEnabled').checked;
+            view.querySelector('#extWeatherFields').style.display = weatherOn ? 'grid' : 'none';
+        }
+
+        function syncRuleEditorVisibility() {
+            var outType = view.querySelector('#fOutputType').value || 'BoxSet';
+            var mediaType = view.querySelector('#fMediaTypes').value || 'Both';
+            var mode = view.querySelector('#fSelectionMode').value || 'SmartTaste';
+            var useLlm = !!view.querySelector('#fUseLlm').checked;
+            var isVirtualOnly = outType === 'VirtualOnly';
+            var perUserCb = view.querySelector('#fEnablePerUser');
+
+            view.querySelector('#fPlaylistUserWrap').style.display = outType === 'Playlist' ? '' : 'none';
+            view.querySelector('#fMovieRatioWrap').style.display = mediaType === 'Both' ? '' : 'none';
+            view.querySelector('#fSmartOptionsBox').style.display = mode === 'SmartTaste' ? 'block' : 'none';
+
+            // LLM sub-options & global LLM warning
+            view.querySelector('#fLlmSubOptions').style.display = useLlm ? 'block' : 'none';
+            view.querySelector('#fWriteOverviewWrap').style.display = outType === 'BoxSet' ? 'block' : 'none';
+            var globalLlmOn = !!(currentConfig.Llm && currentConfig.Llm.Enabled);
+            view.querySelector('#fLlmGlobalWarn').style.display = (useLlm && !globalLlmOn) ? 'block' : 'none';
+
+            // Per-user picks: auto-enabled in VirtualOnly mode
+            if (isVirtualOnly) {
+                perUserCb.checked = true;
+                perUserCb.disabled = true;
+                view.querySelector('#fVirtualOnlyHint').style.display = 'block';
+            } else {
+                perUserCb.disabled = false;
+                view.querySelector('#fVirtualOnlyHint').style.display = 'none';
+            }
+            var perUserOn = isVirtualOnly || !!perUserCb.checked;
+            view.querySelector('#fPerUserSubOptions').style.display = perUserOn ? 'block' : 'none';
+        }
+
         function renderGlobalSettings() {
             ensureDefaults(currentConfig);
             var llm = currentConfig.Llm;
@@ -138,7 +251,6 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#llmApiStyle').value = llm.ApiStyle || 'auto';
             view.querySelector('#llmTimeout').value = llm.TimeoutSeconds || 90;
             view.querySelector('#llmRecallMult').value = llm.RecallMultiplier || 3;
-            toggleLlmBox();
 
             var ext = currentConfig.External;
             view.querySelector('#extEnableImdb').checked = ext.EnableImdbDataset !== false;
@@ -149,6 +261,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#extWeatherLon').value = ext.WeatherLongitude || '';
             view.querySelector('#extTmdbKey').value = ext.TmdbApiKey || '';
             view.querySelector('#extWatchlistRss').value = ext.WatchlistRssUrls || '';
+
+            syncGlobalVisibility();
         }
 
         function readLlmSettingsFromDom() {
@@ -178,56 +292,15 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             });
         }
 
-        function toggleLlmBox() {
-            var enabled = !!view.querySelector('#llmEnabled').checked;
-            view.querySelector('#llmFieldsBox').style.opacity = enabled ? '1' : '0.55';
-        }
-
-        function findRuleIndexById(id) {
-            if (!id) return -1;
-            var list = currentConfig.Rules || [];
-            for (var i = 0; i < list.length; i++) {
-                if (list[i] && list[i].Id === id) return i;
-            }
-            return -1;
-        }
-
-        function statusByRuleId(id) {
-            var list = serverStatus.RuleStatuses || [];
-            for (var i = 0; i < list.length; i++) {
-                if (list[i].RuleId === id) return list[i];
-            }
-            return null;
-        }
-
-        function libraryNameMap() {
-            var m = {};
-            (serverStatus.Libraries || []).forEach(function (l) {
-                m[String(l.Id)] = l.Name;
-            });
-            return m;
-        }
-
-        function showBanner(msg) {
-            var el = view.querySelector('#dpResultBanner');
-            if (!msg) {
-                el.style.display = 'none';
-                el.textContent = '';
-                return;
-            }
-            el.textContent = msg;
-            el.style.display = 'block';
-        }
-
         function populateUserSelects() {
             var users = serverStatus.Users || [];
             var exclSel = view.querySelector('#fExcludePlayedUser');
             var plSel = view.querySelector('#fPlaylistUser');
             var profSel = view.querySelector('#fProfileUser');
 
-            exclSel.innerHTML = '<option value="">不按观看状态过滤（多用户共享推荐）</option>';
+            exclSel.innerHTML = '<option value="">不按观看状态过滤（多用户共享）</option>';
             plSel.innerHTML = '<option value="">自动使用默认管理员</option>';
-            profSel.innerHTML = '<option value="">全站多用户聚合画像 + 协同过滤（推荐）</option>';
+            profSel.innerHTML = '<option value="">全站多用户聚合 + 协同过滤（默认）</option>';
 
             users.forEach(function (u) {
                 var o1 = document.createElement('option');
@@ -242,7 +315,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
                 var o3 = document.createElement('option');
                 o3.value = u.Id;
-                o3.textContent = '仅学习用户「' + u.Name + '」的个人口味';
+                o3.textContent = '仅按用户「' + u.Name + '」的记录推荐';
                 profSel.appendChild(o3);
             });
         }
@@ -264,10 +337,6 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     '<span>' + escapeHtml(l.Name) + typeTag + '</span>' +
                     '</label>';
             }).join('');
-        }
-
-        function normUid(id) {
-            return String(id || '').trim().replace(/-/g, '').toLowerCase();
         }
 
         function renderCoupleUserCheckboxes(selectedCsv) {
@@ -292,6 +361,23 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             }).join('');
         }
 
+        function persistConfig(successToast) {
+            setBusy(true);
+            return ApiClient.updatePluginConfiguration(PLUGIN_ID, currentConfig).then(function (res) {
+                setBusy(false);
+                if (successToast) {
+                    toast(successToast);
+                } else {
+                    Dashboard.processPluginConfigurationUpdateResult(res);
+                }
+                return true;
+            }).catch(function (err) {
+                setBusy(false);
+                toast('保存失败: ' + (err && err.message ? err.message : err));
+                throw err;
+            });
+        }
+
         function renderRulesList() {
             var rules = currentConfig.Rules || [];
             var listEl = view.querySelector('#dpRulesList');
@@ -311,45 +397,49 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 var libNames = libIds.length
                     ? libIds.map(function (id) { return libMap[id] || ('#' + id); }).join(', ')
                     : '全部媒体库';
-                var mediaLabel = r.MediaTypes === 'Series' ? '剧集' : (r.MediaTypes === 'Both' ? '电影+剧集' : '电影');
+                var mediaLabel = r.MediaTypes === 'Series' ? '剧集' : (r.MediaTypes === 'Both' ? '影剧混合' : '电影');
                 var outLabel = r.OutputType === 'Playlist' ? '播放列表' : (r.OutputType === 'VirtualOnly' ? '千人千面接口' : '合集');
-                var targetInfo = st && st.LastTargetId ? (' ID:' + st.LastTargetId) : (' Rule:' + r.Id);
+                var idTag = (st && st.LastTargetId)
+                    ? (' #' + st.LastTargetId)
+                    : (r.OutputType === 'VirtualOnly' ? (' #' + r.Id) : '');
                 var perUserNum = st ? (Number(st.PerUserCount) || 0) : 0;
                 var perUserBadge = perUserNum > 0
                     ? ('<span class="dp-badge">千人千面 ' + escapeHtml(perUserNum) + '人</span>')
                     : '';
                 var lastInfo = st && st.LastDate
-                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + (Number(st.CurrentCount) || 0) + ' 项 / 冷却记录 ' + (Number(st.CooldownTrackedCount) || 0) + ' 项）')
-                    : '尚未执行过刷新';
-                var filters = [];
-                filters.push('算法:' + (r.SelectionMode || 'SmartTaste') + (r.UseLlm ? '+LLM' : ''));
-                if (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') filters.push('场景:' + r.LibraryArchetype);
-                if (Number(r.MinRating) > 0) filters.push('评分≥' + r.MinRating);
-                if (r.MediaTypes === 'Both' && Number(r.MovieRatioPercent) > 0) filters.push('电影' + r.MovieRatioPercent + '%');
-                if (Number(r.MinYear) > 0 || Number(r.MaxYear) > 0) filters.push('年份 ' + (r.MinYear || '') + '~' + (r.MaxYear || ''));
-                if (r.BoostTags) filters.push('加权: ' + r.BoostTags);
-                var themeLine = (st && st.LastTheme)
-                    ? ('<br/><span style="color:#67d65e;">今日主题「' + escapeHtml(st.LastTheme) + '」</span>' + (st.LastEditorial ? (' — ' + escapeHtml(st.LastEditorial.slice(0, 90)) + (st.LastEditorial.length > 90 ? '…' : '')) : ''))
+                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + (Number(st.CurrentCount) || 0) + ' 项 / 冷却 ' + (Number(st.CooldownTrackedCount) || 0) + ' 项）')
+                    : '尚未刷新';
+
+                var details = [];
+                details.push((r.SelectionMode || 'SmartTaste') + (r.UseLlm ? ' + LLM' : ''));
+                if (Number(r.MinRating) > 0) details.push('评分≥' + r.MinRating);
+                if (r.MediaTypes === 'Both' && Number(r.MovieRatioPercent) > 0) details.push('电影' + r.MovieRatioPercent + '%');
+                if (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') details.push(r.LibraryArchetype);
+
+                var themeBlock = (st && st.LastTheme)
+                    ? ('<div class="dp-rule-theme">今日主题「' + escapeHtml(st.LastTheme) + '」' +
+                        (st.LastEditorial ? (' — ' + escapeHtml(st.LastEditorial.slice(0, 88)) + (st.LastEditorial.length > 88 ? '…' : '')) : '') +
+                        '</div>')
                     : '';
 
                 return '<div class="dp-rule-row' + (r.Enabled ? '' : ' dp-disabled') + '" data-rule-id="' + escapeHtml(r.Id) + '">' +
-                    '<div>' +
+                    '<div class="dp-rule-info">' +
                         '<div class="dp-rule-title">' +
                             '<span>' + escapeHtml(r.Name) + '</span>' +
                             '<span class="dp-badge ' + (r.Enabled ? '' : 'dp-badge-muted') + '">' + (r.Enabled ? '已启用' : '已停用') + '</span>' +
-                            '<span class="dp-badge dp-badge-blue">' + escapeHtml(outLabel + targetInfo) + '</span>' +
+                            '<span class="dp-badge dp-badge-blue">' + escapeHtml(outLabel + idTag) + '</span>' +
                             perUserBadge +
                             '<span class="dp-badge dp-badge-muted">' + escapeHtml(mediaLabel + ' · ' + r.Count + '项 · 冷却' + r.CooldownDays + '天') + '</span>' +
                         '</div>' +
                         '<div class="dp-rule-meta">' +
-                            '来源: ' + escapeHtml(libNames) + (filters.length ? ' ｜ ' + escapeHtml(filters.join(' · ')) : '') +
-                            '<br/>' + escapeHtml(lastInfo) + themeLine +
+                            escapeHtml(libNames) + ' ｜ ' + escapeHtml(details.join(' · ')) + '<br/>' + escapeHtml(lastInfo) +
                         '</div>' +
+                        themeBlock +
                     '</div>' +
                     '<div class="dp-actions">' +
-                        '<button is="emby-button" type="button" class="raised dp-btn-edit" data-rule-id="' + escapeHtml(r.Id) + '">编辑</button>' +
-                        '<button is="emby-button" type="button" class="raised dp-btn-rotate" data-rule-id="' + escapeHtml(r.Id) + '">换一批</button>' +
-                        '<button is="emby-button" type="button" class="raised dp-btn-del" data-rule-id="' + escapeHtml(r.Id) + '">删除</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-inline dp-btn-edit" data-rule-id="' + escapeHtml(r.Id) + '">编辑</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-inline dp-btn-rotate" data-rule-id="' + escapeHtml(r.Id) + '">换一批</button>' +
+                        '<button is="emby-button" type="button" class="raised dp-btn-danger dp-btn-del" data-rule-id="' + escapeHtml(r.Id) + '">删除</button>' +
                     '</div>' +
                 '</div>';
             }).join('');
@@ -357,67 +447,47 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             listEl.querySelectorAll('.dp-btn-edit').forEach(function (btn) {
                 btn.addEventListener('click', function () {
                     if (isBusy) return;
-                    var rid = btn.getAttribute('data-rule-id');
-                    openEditor(rid);
+                    openRuleEditor(btn.getAttribute('data-rule-id'));
                 });
             });
+
             listEl.querySelectorAll('.dp-btn-rotate').forEach(function (btn) {
                 btn.addEventListener('click', function () {
                     if (isBusy) return;
                     var rid = btn.getAttribute('data-rule-id');
-                    if (rid) {
-                        saveWithAutoApply().then(function (ok) {
-                            if (ok) return triggerRun(rid, true);
-                        }).catch(function () {});
-                    }
+                    if (rid) triggerRun(rid, true);
                 });
             });
+
             listEl.querySelectorAll('.dp-btn-del').forEach(function (btn) {
                 btn.addEventListener('click', function () {
                     if (isBusy) return;
                     var rid = btn.getAttribute('data-rule-id');
                     var idx = findRuleIndexById(rid);
-                    if (idx >= 0) {
-                        currentConfig.Rules.splice(idx, 1);
-                        if (editingRuleId === rid) {
-                            closeEditor();
-                        }
+                    if (idx < 0) return;
+                    var name = currentConfig.Rules[idx].Name || rid;
+                    if (!window.confirm('确定删除规则「' + name + '」吗？')) return;
+
+                    var snapshot = currentConfig.Rules.slice();
+                    currentConfig.Rules.splice(idx, 1);
+                    persistConfig('已删除规则「' + name + '」').then(function () {
                         renderRulesList();
-                        toast('已从列表移除，点击「保存配置」生效');
-                    }
+                    }).catch(function () {
+                        currentConfig.Rules = snapshot;
+                        renderRulesList();
+                    });
                 });
             });
         }
 
-        function togglePlaylistUserVisibility() {
-            var wrap = view.querySelector('#fPlaylistUserWrap');
-            var outType = view.querySelector('#fOutputType').value;
-            wrap.style.display = outType === 'Playlist' ? '' : 'none';
-        }
-
-        function toggleSmartOptionsVisibility() {
-            var box = view.querySelector('#fSmartOptionsBox');
-            var mode = view.querySelector('#fSelectionMode').value;
-            box.style.display = mode === 'SmartTaste' ? '' : 'none';
-        }
-
-        function isEditorOpen() {
-            return view.querySelector('#dpEditorCard').style.display === 'block';
-        }
-
-        function openEditor(ruleId, presetRule) {
-            var existingIdx = ruleId ? findRuleIndexById(ruleId) : -1;
-            var r = presetRule || (existingIdx >= 0 ? currentConfig.Rules[existingIdx] : createDefaultRule());
-            editingRuleId = existingIdx >= 0 ? r.Id : null;
-
-            view.querySelector('#dpEditorTitle').textContent = existingIdx >= 0 ? ('编辑规则：' + r.Name) : '新建精选规则';
+        function fillEditorFields(r) {
             view.querySelector('#fName').value = r.Name || '';
             view.querySelector('#fOutputType').value = r.OutputType || 'BoxSet';
-            view.querySelector('#fMediaTypes').value = r.MediaTypes || 'Movie';
+            view.querySelector('#fMediaTypes').value = r.MediaTypes || 'Both';
             view.querySelector('#fSelectionMode').value = r.SelectionMode || 'SmartTaste';
             view.querySelector('#fLibraryArchetype').value = r.LibraryArchetype || 'Auto';
             view.querySelector('#fCount').value = r.Count != null ? r.Count : 30;
-            view.querySelector('#fCooldownDays').value = r.CooldownDays != null ? r.CooldownDays : 30;
+            view.querySelector('#fCooldownDays').value = r.CooldownDays != null ? r.CooldownDays : 20;
             view.querySelector('#fMinRating').value = r.MinRating != null ? r.MinRating : 7.5;
             view.querySelector('#fMaxPerLead').value = r.MaxPerLeadPerson != null ? r.MaxPerLeadPerson : 1;
             view.querySelector('#fMinYear').value = r.MinYear != null ? r.MinYear : 0;
@@ -445,17 +515,32 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
             renderLibraryCheckboxes(r.LibraryIds || '');
             renderCoupleUserCheckboxes(r.CoupleUserIds || '');
-            togglePlaylistUserVisibility();
-            toggleSmartOptionsVisibility();
+            syncRuleEditorVisibility();
 
-            var card = view.querySelector('#dpEditorCard');
-            card.style.display = 'block';
-            card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            // Auto-expand collapsible sections only when non-default values are already configured
+            var hasFilters = !!(Number(r.MinYear) > 0 || Number(r.MaxYear) > 0 ||
+                r.IncludeGenres || r.ExcludeGenres || r.IncludeTags || r.ExcludeTags ||
+                r.BoostTags || r.ExcludePlayedForUserId);
+            var hasAdvanced = !!((r.SelectionMode && r.SelectionMode !== 'SmartTaste') ||
+                (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') ||
+                r.ProfileUserId || r.CoupleUserIds ||
+                r.EnableRichDimensions === false || r.AllowNostalgiaRewatch === false || r.DedupByWork === false);
+
+            view.querySelector('#dpFiltersDetails').open = hasFilters;
+            view.querySelector('#dpAdvancedDetails').open = hasAdvanced;
         }
 
-        function closeEditor() {
-            editingRuleId = null;
-            view.querySelector('#dpEditorCard').style.display = 'none';
+        function openRuleEditor(ruleId) {
+            var existingIdx = ruleId ? findRuleIndexById(ruleId) : -1;
+            var isNew = existingIdx < 0;
+            var r = isNew ? createDefaultRule() : currentConfig.Rules[existingIdx];
+            editingRuleId = isNew ? null : r.Id;
+
+            view.querySelector('#dpEditorTitle').textContent = isNew ? '新建规则' : ('编辑规则：' + r.Name);
+            view.querySelector('#dpNewPresetsBar').style.display = isNew ? 'flex' : 'none';
+            fillEditorFields(r);
+            showRuleEditorView();
+            window.scrollTo({ top: 0, behavior: 'smooth' });
         }
 
         function readRuleFromEditor() {
@@ -483,15 +568,15 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
             var existingIdx = editingRuleId ? findRuleIndexById(editingRuleId) : -1;
             var baseRule = existingIdx >= 0 ? currentConfig.Rules[existingIdx] : createDefaultRule();
+            var outType = view.querySelector('#fOutputType').value || 'BoxSet';
 
-            // Merge onto existing rule object so future/unknown backend properties are never stripped by cached JS
             return Object.assign({}, baseRule, {
                 Id: (existingIdx >= 0 && baseRule.Id) ? baseRule.Id : genUniqueId(),
                 Enabled: !!view.querySelector('#fEnabled').checked,
                 Name: name,
-                OutputType: view.querySelector('#fOutputType').value || 'BoxSet',
+                OutputType: outType,
                 PlaylistUserId: view.querySelector('#fPlaylistUser').value || '',
-                MediaTypes: view.querySelector('#fMediaTypes').value || 'Movie',
+                MediaTypes: view.querySelector('#fMediaTypes').value || 'Both',
                 LibraryIds: selectedLibs.join(','),
                 LibraryArchetype: view.querySelector('#fLibraryArchetype').value || 'Auto',
                 MinRating: parseBoundedNumber(view.querySelector('#fMinRating').value, 7.5, 0, 10, true),
@@ -504,7 +589,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 BoostTags: (view.querySelector('#fBoostTags').value || '').trim(),
                 ExcludePlayedForUserId: view.querySelector('#fExcludePlayedUser').value || '',
                 Count: parseBoundedNumber(view.querySelector('#fCount').value, 30, 1, 500, false),
-                CooldownDays: parseBoundedNumber(view.querySelector('#fCooldownDays').value, 30, 0, 365, false),
+                CooldownDays: parseBoundedNumber(view.querySelector('#fCooldownDays').value, 20, 0, 365, false),
                 MaxPerLeadPerson: parseBoundedNumber(view.querySelector('#fMaxPerLead').value, 1, 0, 50, false),
                 SelectionMode: view.querySelector('#fSelectionMode').value || 'SmartTaste',
                 ProfileUserId: view.querySelector('#fProfileUser').value || '',
@@ -515,7 +600,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 UseLlm: !!view.querySelector('#fUseLlm').checked,
                 WriteBoxSetOverview: !!view.querySelector('#fWriteOverview').checked,
                 CuratorPrompt: (view.querySelector('#fCuratorPrompt').value || '').trim(),
-                EnablePerUserPicks: !!view.querySelector('#fEnablePerUser').checked,
+                EnablePerUserPicks: outType === 'VirtualOnly' ? true : !!view.querySelector('#fEnablePerUser').checked,
                 EnablePerUserLlm: !!view.querySelector('#fEnablePerUserLlm').checked,
                 EnableRichDimensions: !!view.querySelector('#fEnableRichDims').checked,
                 AllowNostalgiaRewatch: !!view.querySelector('#fAllowRewatch').checked,
@@ -523,34 +608,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             });
         }
 
-        function saveWithAutoApply() {
-            var hadOpenEditor = isEditorOpen();
-            var snapshot = currentConfig.Rules.slice();
-            if (hadOpenEditor) {
-                var rule = readRuleFromEditor();
-                if (!rule) return Promise.resolve(false);
-                var idx = editingRuleId ? findRuleIndexById(editingRuleId) : -1;
-                if (idx >= 0) currentConfig.Rules[idx] = rule;
-                else currentConfig.Rules.push(rule);
-            }
-
-            return saveConfig().then(function (ok) {
-                if (hadOpenEditor) {
-                    closeEditor();
-                    renderRulesList();
-                }
-                return ok;
-            }).catch(function (err) {
-                if (hadOpenEditor) {
-                    currentConfig.Rules = snapshot;
-                    renderRulesList();
-                }
-                throw err;
-            });
-        }
-
         function loadAll() {
-            closeEditor();
+            showRulesListView();
             setBusy(true);
             return Promise.all([
                 ApiClient.getPluginConfiguration(PLUGIN_ID),
@@ -569,61 +628,6 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             }).catch(function (err) {
                 setBusy(false);
                 toast('加载配置失败: ' + (err && err.message ? err.message : err));
-            });
-        }
-
-        function saveConfig() {
-            currentConfig.Llm = readLlmSettingsFromDom();
-            currentConfig.External = readExternalSettingsFromDom();
-            setBusy(true);
-            return ApiClient.updatePluginConfiguration(PLUGIN_ID, currentConfig).then(function (res) {
-                setBusy(false);
-                Dashboard.processPluginConfigurationUpdateResult(res);
-                return true;
-            }).catch(function (err) {
-                setBusy(false);
-                toast('保存失败: ' + (err && err.message ? err.message : err));
-                throw err;
-            });
-        }
-
-        function testExternalSignals() {
-            if (isBusy) return;
-            var ext = readExternalSettingsFromDom();
-            setBusy(true);
-            ApiClient.ajax({
-                type: 'POST',
-                url: ApiClient.getUrl('DailyPicks/TestExternal'),
-                data: JSON.stringify(ext),
-                contentType: 'application/json',
-                dataType: 'json'
-            }).then(function (resp) {
-                setBusy(false);
-                var lines = [];
-                if (resp && resp.WeatherConfigured) {
-                    lines.push(resp.WeatherSuccess
-                        ? ('天气信号正常：' + resp.WeatherSummary)
-                        : ('天气信号失败：' + (resp.WeatherError || '未知错误')));
-                } else {
-                    lines.push('天气信号：未填写经纬度（已关闭）');
-                }
-                if (resp && resp.TmdbConfigured) {
-                    lines.push(resp.TmdbSuccess
-                        ? ('TMDB 信号正常：热播 ' + (resp.TmdbTrendingCount || 0) + ' 部，院线联动 ' + (resp.TmdbTheatricalCount || 0) + ' 部')
-                        : ('TMDB 信号失败：' + (resp.TmdbError || '未知错误')));
-                } else {
-                    lines.push('TMDB 信号：未填写 API Key（已关闭）');
-                }
-                if (resp && resp.WatchlistConfigured) {
-                    lines.push(resp.WatchlistSuccess
-                        ? ('想看 RSS 正常：解析到 ' + (resp.WatchlistItemCount || 0) + ' 条')
-                        : ('想看 RSS 失败：' + (resp.WatchlistError || '未知错误')));
-                }
-                showBanner(lines.join('\n'));
-                toast('外部信号检测完成');
-            }).catch(function (err) {
-                setBusy(false);
-                toast('检测请求失败: ' + (err && err.message ? err.message : err));
             });
         }
 
@@ -650,15 +654,57 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             }).then(function (resp) {
                 setBusy(false);
                 if (resp && resp.Success) {
-                    showBanner('LLM 连通性测试成功！\n接口: ' + resp.EndpointUsed + '\n回复: ' + resp.Reply);
+                    showBanner('LLM 连接成功\n接口: ' + resp.EndpointUsed + '\n回复: ' + resp.Reply, false);
                     toast('LLM 连接成功');
                 } else {
-                    showBanner('LLM 连接失败：' + (resp && resp.Error ? resp.Error : '未知错误'));
+                    showBanner('LLM 连接失败：' + (resp && resp.Error ? resp.Error : '未知错误'), true);
                     toast('LLM 连接失败');
                 }
             }).catch(function (err) {
                 setBusy(false);
                 toast('测试请求失败: ' + (err && err.message ? err.message : err));
+            });
+        }
+
+        function testExternalSignals() {
+            if (isBusy) return;
+            var ext = readExternalSettingsFromDom();
+            if (!ext.WeatherEnabled) {
+                ext.WeatherLatitude = '';
+                ext.WeatherLongitude = '';
+            }
+            setBusy(true);
+            ApiClient.ajax({
+                type: 'POST',
+                url: ApiClient.getUrl('DailyPicks/TestExternal'),
+                data: JSON.stringify(ext),
+                contentType: 'application/json',
+                dataType: 'json'
+            }).then(function (resp) {
+                setBusy(false);
+                var lines = [];
+                var hasErr = false;
+                if (resp && resp.WeatherConfigured) {
+                    if (resp.WeatherSuccess) lines.push('天气正常：' + resp.WeatherSummary);
+                    else { hasErr = true; lines.push('天气失败：' + (resp.WeatherError || '未知错误')); }
+                } else {
+                    lines.push('天气：未启用');
+                }
+                if (resp && resp.TmdbConfigured) {
+                    if (resp.TmdbSuccess) lines.push('TMDB 正常：热播 ' + (resp.TmdbTrendingCount || 0) + ' 部，院线联动 ' + (resp.TmdbTheatricalCount || 0) + ' 部');
+                    else { hasErr = true; lines.push('TMDB 失败：' + (resp.TmdbError || '未知错误')); }
+                } else {
+                    lines.push('TMDB：未填写 API Key');
+                }
+                if (resp && resp.WatchlistConfigured) {
+                    if (resp.WatchlistSuccess) lines.push('想看 RSS 正常：解析到 ' + (resp.WatchlistItemCount || 0) + ' 条');
+                    else { hasErr = true; lines.push('想看 RSS 失败：' + (resp.WatchlistError || '未知错误')); }
+                }
+                showBanner(lines.join('\n'), hasErr);
+                toast('外部信号检测完成');
+            }).catch(function (err) {
+                setBusy(false);
+                toast('检测请求失败: ' + (err && err.message ? err.message : err));
             });
         }
 
@@ -677,15 +723,15 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 setBusy(false);
                 var results = (resp && resp.Results) || [];
                 if (!results.length) {
-                    showBanner('没有可执行的已启用规则。');
+                    showBanner('没有可执行的已启用规则。', false);
                 } else {
                     var lines = results.map(function (r) {
                         var idPart = r.TargetId ? (' [' + r.OutputType + ' ID=' + r.TargetId + ']') : '';
-                        return '• ' + r.RuleName + idPart + '：' + r.Message;
+                        return r.RuleName + idPart + '：' + r.Message;
                     });
-                    showBanner(lines.join('\n'));
+                    showBanner(lines.join('\n'), false);
                 }
-                toast('每日精选同步完成');
+                toast('同步完成');
                 return loadAll();
             }).catch(function (err) {
                 setBusy(false);
@@ -693,26 +739,60 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             });
         }
 
-        view.querySelector('#fOutputType').addEventListener('change', togglePlaylistUserVisibility);
-        view.querySelector('#fSelectionMode').addEventListener('change', toggleSmartOptionsVisibility);
-        view.querySelector('#llmEnabled').addEventListener('change', toggleLlmBox);
-        view.querySelector('#btnTestLlm').addEventListener('click', testLlmConnection);
-        view.querySelector('#btnTestExternal').addEventListener('click', testExternalSignals);
-
-        view.querySelector('#btnAddMixedPreset').addEventListener('click', function () {
-            if (!isBusy) openEditor(null, createDefaultRule({ Name: '今日推荐', MediaTypes: 'Both', CooldownDays: 20 }));
-        });
-        view.querySelector('#btnAddMoviePreset').addEventListener('click', function () {
-            if (!isBusy) openEditor(null, createDefaultRule({ Name: '每日电影精选', MediaTypes: 'Movie', CooldownDays: 30 }));
-        });
-        view.querySelector('#btnAddSeriesPreset').addEventListener('click', function () {
-            if (!isBusy) openEditor(null, createDefaultRule({ Name: '每日剧集精选', MediaTypes: 'Series', Count: 20, CooldownDays: 30, MaxPerLeadPerson: 2 }));
-        });
-        view.querySelector('#btnAddCustomRule').addEventListener('click', function () {
-            if (!isBusy) openEditor(null);
+        // Tab switching
+        view.querySelectorAll('.dp-tab').forEach(function (tabBtn) {
+            tabBtn.addEventListener('click', function () {
+                if (isBusy) return;
+                var target = tabBtn.getAttribute('data-tab');
+                if (target === 'rules') showRulesListView();
+                switchTab(target);
+            });
         });
 
-        view.querySelector('#btnApplyRule').addEventListener('click', function () {
+        // Conditional visibility bindings
+        view.querySelector('#llmEnabled').addEventListener('change', syncGlobalVisibility);
+        view.querySelector('#llmEnableEmbeddings').addEventListener('change', syncGlobalVisibility);
+        view.querySelector('#extWeatherEnabled').addEventListener('change', syncGlobalVisibility);
+
+        view.querySelector('#fOutputType').addEventListener('change', syncRuleEditorVisibility);
+        view.querySelector('#fMediaTypes').addEventListener('change', syncRuleEditorVisibility);
+        view.querySelector('#fSelectionMode').addEventListener('change', syncRuleEditorVisibility);
+        view.querySelector('#fUseLlm').addEventListener('change', syncRuleEditorVisibility);
+        view.querySelector('#fEnablePerUser').addEventListener('change', syncRuleEditorVisibility);
+
+        // Rules list actions
+        view.querySelector('#btnNewRule').addEventListener('click', function () {
+            if (!isBusy) openRuleEditor(null);
+        });
+        view.querySelector('#btnEmptyNewRule').addEventListener('click', function () {
+            if (!isBusy) openRuleEditor(null);
+        });
+        view.querySelector('#btnRunAll').addEventListener('click', function () {
+            if (!isBusy) triggerRun('', false);
+        });
+        view.querySelector('#btnForceAll').addEventListener('click', function () {
+            if (!isBusy) triggerRun('', true);
+        });
+
+        // Quick-fill templates inside new rule editor
+        view.querySelectorAll('.dp-preset-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                if (isBusy) return;
+                var p = btn.getAttribute('data-preset');
+                if (p === 'mixed') fillEditorFields(createDefaultRule({ Name: '今日推荐', MediaTypes: 'Both', Count: 30, CooldownDays: 20 }));
+                else if (p === 'movie') fillEditorFields(createDefaultRule({ Name: '每日电影精选', MediaTypes: 'Movie', Count: 30, CooldownDays: 30 }));
+                else if (p === 'series') fillEditorFields(createDefaultRule({ Name: '每日剧集精选', MediaTypes: 'Series', Count: 20, CooldownDays: 30, MaxPerLeadPerson: 2 }));
+            });
+        });
+
+        // Rule editor save & cancel
+        view.querySelector('#btnBackToList').addEventListener('click', function () {
+            if (!isBusy) showRulesListView();
+        });
+        view.querySelector('#btnCancelEdit').addEventListener('click', function () {
+            if (!isBusy) showRulesListView();
+        });
+        view.querySelector('#btnSaveRule').addEventListener('click', function () {
             if (isBusy) return;
             var rule = readRuleFromEditor();
             if (!rule) return;
@@ -721,38 +801,39 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (idx >= 0) currentConfig.Rules[idx] = rule;
             else currentConfig.Rules.push(rule);
 
-            saveConfig().then(function () {
-                closeEditor();
+            persistConfig('规则已保存').then(function () {
+                showRulesListView();
                 renderRulesList();
             }).catch(function () {
                 currentConfig.Rules = snapshot;
-                renderRulesList();
             });
         });
 
-        view.querySelector('#btnCancelEdit').addEventListener('click', closeEditor);
-
-        view.querySelector('#btnSaveAll').addEventListener('click', function () {
+        // Global LLM tab actions
+        view.querySelector('#btnSaveLlm').addEventListener('click', function () {
             if (isBusy) return;
-            saveWithAutoApply().catch(function () {});
+            var snapshot = currentConfig.Llm;
+            currentConfig.Llm = readLlmSettingsFromDom();
+            persistConfig('LLM 设置已保存').catch(function () {
+                currentConfig.Llm = snapshot;
+            });
         });
+        view.querySelector('#btnTestLlm').addEventListener('click', testLlmConnection);
 
-        view.querySelector('#btnRunAll').addEventListener('click', function () {
+        // Global External tab actions
+        view.querySelector('#btnSaveExternal').addEventListener('click', function () {
             if (isBusy) return;
-            saveWithAutoApply().then(function (ok) {
-                if (ok) return triggerRun('', false);
-            }).catch(function () {});
+            var snapshot = currentConfig.External;
+            currentConfig.External = readExternalSettingsFromDom();
+            persistConfig('外部信号设置已保存').catch(function () {
+                currentConfig.External = snapshot;
+            });
         });
-
-        view.querySelector('#btnForceAll').addEventListener('click', function () {
-            if (isBusy) return;
-            saveWithAutoApply().then(function (ok) {
-                if (ok) return triggerRun('', true);
-            }).catch(function () {});
-        });
+        view.querySelector('#btnTestExternal').addEventListener('click', testExternalSignals);
 
         view.addEventListener('viewshow', function () {
             showBanner('');
+            switchTab('rules');
             loadAll();
         });
     };

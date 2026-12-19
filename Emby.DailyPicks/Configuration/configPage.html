@@ -6,317 +6,418 @@
 <body>
 <div id="DailyPicksConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-controller="__plugin/DailyPicksConfigPageJs">
     <style>
-        .dp-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
-        .dp-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-        .dp-card { background: rgba(128,128,128,0.10); border: 1px solid rgba(128,128,128,0.22); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
-        .dp-rule-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid rgba(128,128,128,0.2); border-radius: 8px; margin-bottom: 10px; background: rgba(128,128,128,0.06); }
-        .dp-rule-row.dp-disabled { opacity: 0.6; }
-        .dp-rule-title { font-size: 1.08em; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-        .dp-rule-meta { font-size: 0.88em; opacity: 0.82; margin-top: 4px; line-height: 1.5; }
-        .dp-badge { display: inline-block; font-size: 0.78em; padding: 2px 8px; border-radius: 10px; background: rgba(82,181,75,0.2); color: #67d65e; }
-        .dp-badge.dp-badge-muted { background: rgba(128,128,128,0.22); color: inherit; }
-        .dp-badge.dp-badge-blue { background: rgba(59,130,246,0.22); color: #60a5fa; }
+        .dp-wrap { max-width: 980px; }
+        .dp-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; margin-bottom: 14px; }
+        .dp-top h2 { margin: 0; font-size: 1.45em; font-weight: 600; }
+        .dp-muted { font-size: 0.88em; opacity: 0.72; line-height: 1.5; }
+        .dp-tabs { display: flex; gap: 4px; border-bottom: 1px solid rgba(128,128,128,0.28); margin-bottom: 18px; }
+        .dp-tab { background: transparent; border: none; border-bottom: 2px solid transparent; color: inherit; opacity: 0.72; padding: 10px 18px; font-size: 0.96em; font-weight: 500; cursor: pointer; margin-bottom: -1px; transition: opacity 0.15s, border-color 0.15s; }
+        .dp-tab:hover { opacity: 1; }
+        .dp-tab.dp-tab-active { opacity: 1; border-bottom-color: #52b54b; color: #67d65e; font-weight: 600; }
+        .dp-panel { display: none; }
+        .dp-panel.dp-panel-active { display: block; }
+        .dp-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+        .dp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .dp-btn-primary { width: auto !important; display: inline-flex !important; align-items: center; justify-content: center; background: #52b54b !important; color: #fff !important; }
+        .dp-btn-inline { width: auto !important; display: inline-flex !important; align-items: center; justify-content: center; }
+        .dp-btn-danger { width: auto !important; display: inline-flex !important; color: #ef6c6c !important; }
+        .dp-banner { display: none; padding: 12px 14px; border-radius: 6px; margin-bottom: 16px; background: rgba(82,181,75,0.14); border: 1px solid rgba(82,181,75,0.38); white-space: pre-line; font-size: 0.9em; line-height: 1.55; }
+        .dp-banner.dp-banner-err { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.38); }
+        .dp-card { background: rgba(128,128,128,0.08); border: 1px solid rgba(128,128,128,0.20); border-radius: 8px; padding: 16px 18px; margin-bottom: 14px; }
+        .dp-card-title { font-size: 1.02em; font-weight: 600; margin-bottom: 10px; }
+        .dp-rule-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border: 1px solid rgba(128,128,128,0.22); border-radius: 8px; margin-bottom: 10px; background: rgba(128,128,128,0.06); }
+        .dp-rule-row.dp-disabled { opacity: 0.58; }
+        .dp-rule-info { flex: 1 1 360px; min-width: 0; }
+        .dp-rule-title { font-size: 1.04em; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .dp-rule-meta { font-size: 0.86em; opacity: 0.78; margin-top: 5px; line-height: 1.55; }
+        .dp-rule-theme { color: #67d65e; margin-top: 4px; font-size: 0.86em; line-height: 1.45; }
+        .dp-badge { display: inline-block; font-size: 0.75em; padding: 2px 8px; border-radius: 10px; background: rgba(82,181,75,0.18); color: #67d65e; font-weight: 500; }
+        .dp-badge-muted { background: rgba(128,128,128,0.22); color: inherit; }
+        .dp-badge-blue { background: rgba(59,130,246,0.20); color: #60a5fa; }
         .dp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
-        .dp-libs { display: flex; flex-wrap: wrap; gap: 10px 18px; padding: 8px 10px; border-radius: 6px; background: rgba(128,128,128,0.08); }
-        .dp-banner { display: none; padding: 12px 14px; border-radius: 8px; margin-bottom: 14px; background: rgba(82,181,75,0.16); border: 1px solid rgba(82,181,75,0.35); white-space: pre-line; font-size: 0.92em; line-height: 1.5; }
-        .dp-editor { display: none; border-color: rgba(82,181,75,0.45); }
-        .dp-editor-title { font-size: 1.1em; font-weight: 600; margin-bottom: 12px; }
-        .dp-muted { font-size: 0.86em; opacity: 0.76; }
+        .dp-subbox { margin-top: 12px; padding: 12px 14px; border-radius: 6px; background: rgba(128,128,128,0.07); border: 1px solid rgba(128,128,128,0.16); }
+        .dp-libs { display: flex; flex-wrap: wrap; gap: 10px 18px; padding: 10px 12px; border-radius: 6px; background: rgba(128,128,128,0.07); border: 1px solid rgba(128,128,128,0.14); }
+        .dp-check-list { display: flex; flex-direction: column; gap: 10px; }
+        .dp-check-row { display: flex; flex-wrap: wrap; gap: 12px 22px; }
+        .dp-details { border: 1px solid rgba(128,128,128,0.20); border-radius: 8px; margin-bottom: 14px; background: rgba(128,128,128,0.05); }
+        .dp-details summary { padding: 12px 16px; cursor: pointer; font-weight: 600; font-size: 0.96em; list-style: none; display: flex; align-items: center; justify-content: space-between; user-select: none; }
+        .dp-details summary::-webkit-details-marker { display: none; }
+        .dp-details summary::after { content: '展开'; font-size: 0.82em; font-weight: 400; opacity: 0.68; }
+        .dp-details[open] summary::after { content: '收起'; }
+        .dp-details-body { padding: 4px 16px 16px 16px; border-top: 1px solid rgba(128,128,128,0.14); }
+        .dp-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; padding: 10px 14px; border-radius: 6px; background: rgba(82,181,75,0.09); border: 1px solid rgba(82,181,75,0.24); font-size: 0.88em; }
+        .dp-preset-btn { background: rgba(128,128,128,0.18); border: 1px solid rgba(128,128,128,0.28); color: inherit; border-radius: 4px; padding: 4px 10px; cursor: pointer; font-size: 0.92em; }
+        .dp-preset-btn:hover { border-color: #52b54b; color: #67d65e; }
+        .dp-footer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-top: 6px; }
+        .dp-hint { font-size: 0.84em; opacity: 0.72; margin-top: 6px; }
+        .dp-warn-inline { font-size: 0.84em; color: #eab308; margin-top: 4px; }
+        .dp-empty { padding: 28px 16px; text-align: center; border: 1px dashed rgba(128,128,128,0.32); border-radius: 8px; }
     </style>
 
     <div data-role="content">
-        <div class="content-primary">
-            <div class="dp-header">
+        <div class="content-primary dp-wrap">
+            <div class="dp-top">
                 <div>
-                    <h2 style="margin: 0 0 4px 0;">Daily Picks 每日精选 (v6.0)</h2>
-                    <div class="dp-muted">通用多规则四族软饱和智能策展引擎：支持电影、剧集、动漫与收藏库，每日自动轮换并输出至合集 (BoxSet)、播放列表 (Playlist) 或千人千面接口 (VirtualOnly)。</div>
+                    <h2>Daily Picks 每日精选</h2>
+                    <div class="dp-muted">按规则每日自动轮换 Emby 合集、播放列表或千人千面推荐，计划任务默认每天 04:00 运行。</div>
                 </div>
-                <div class="dp-actions">
-                    <button is="emby-button" type="button" class="raised" id="btnAddMixedPreset">+ 今日混合推荐(影+剧)</button>
-                    <button is="emby-button" type="button" class="raised" id="btnAddMoviePreset">+ 每日电影精选</button>
-                    <button is="emby-button" type="button" class="raised" id="btnAddSeriesPreset">+ 每日剧集精选</button>
-                    <button is="emby-button" type="button" class="raised" id="btnAddCustomRule">+ 自定义规则</button>
-                </div>
+            </div>
+
+            <div class="dp-tabs" role="tablist">
+                <button type="button" class="dp-tab dp-tab-active" data-tab="rules">精选规则</button>
+                <button type="button" class="dp-tab" data-tab="llm">LLM 与向量</button>
+                <button type="button" class="dp-tab" data-tab="external">外部信号</button>
             </div>
 
             <div id="dpResultBanner" class="dp-banner"></div>
 
-            <div class="dp-card">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-                    <div>
-                        <strong>LLM 语义策展与向量设置（可选，全局共享）</strong>
-                        <div class="dp-muted">支持任意 OpenAI 兼容接口（OpenAI / DeepSeek / 本地无 Key Ollama 等），未开启或超时自动回退纯 SmartTaste 算法。</div>
+            <!-- ==================== TAB 1: 精选规则 ==================== -->
+            <div id="dpPanelRules" class="dp-panel dp-panel-active">
+
+                <!-- View A: 规则列表 -->
+                <div id="dpRulesListView">
+                    <div class="dp-toolbar">
+                        <div class="dp-actions">
+                            <button is="emby-button" type="button" class="raised dp-btn-primary" id="btnNewRule">+ 新建规则</button>
+                        </div>
+                        <div class="dp-actions">
+                            <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnRunAll">立即刷新全部</button>
+                            <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnForceAll">全部换一批</button>
+                        </div>
                     </div>
-                    <div class="dp-actions">
-                        <button is="emby-button" type="button" class="raised" id="btnTestLlm">测试 LLM 连通性</button>
+
+                    <div id="dpRulesList"></div>
+
+                    <div id="dpEmptyHint" class="dp-empty" style="display:none;">
+                        <div style="font-size:1.02em; font-weight:500; margin-bottom:6px;">还没有配置精选规则</div>
+                        <div class="dp-muted" style="margin-bottom:14px;">点下方按钮快速创建一条，保存后即可在 Emby 后台计划任务中每天自动刷新。</div>
+                        <button is="emby-button" type="button" class="raised dp-btn-primary" id="btnEmptyNewRule">+ 新建第一条规则</button>
                     </div>
                 </div>
-                <div style="display:flex; flex-wrap:wrap; gap:18px; margin-bottom:10px;">
-                    <label class="checkboxContainer" style="margin:0;">
+
+                <!-- View B: 规则编辑（主从切换，独立视图） -->
+                <div id="dpRuleEditorView" style="display:none;">
+                    <div class="dp-toolbar">
+                        <div class="dp-actions">
+                            <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnBackToList">← 返回规则列表</button>
+                            <strong id="dpEditorTitle" style="font-size:1.12em; margin-left:6px;">新建规则</strong>
+                        </div>
+                    </div>
+
+                    <div id="dpNewPresetsBar" class="dp-presets" style="display:none;">
+                        <span>快速套用模板：</span>
+                        <button type="button" class="dp-preset-btn" data-preset="mixed">今日影剧混合 (30项)</button>
+                        <button type="button" class="dp-preset-btn" data-preset="movie">每日电影精选 (30项)</button>
+                        <button type="button" class="dp-preset-btn" data-preset="series">每日剧集精选 (20项)</button>
+                    </div>
+
+                    <!-- 基础设置 -->
+                    <div class="dp-card">
+                        <div class="dp-card-title">基础设置</div>
+                        <div class="dp-grid">
+                            <div class="inputContainer">
+                                <input is="emby-input" id="fName" type="text" label="规则 / 目标合集名称" required="required" />
+                            </div>
+                            <div class="selectContainer">
+                                <select is="emby-select" id="fOutputType" label="输出方式">
+                                    <option value="BoxSet">Emby 合集 (BoxSet，全员可见)</option>
+                                    <option value="Playlist">Emby 播放列表 (Playlist)</option>
+                                    <option value="VirtualOnly">仅千人千面接口 (VirtualOnly，供 vlib 调用)</option>
+                                </select>
+                            </div>
+                            <div class="selectContainer" id="fPlaylistUserWrap" style="display:none;">
+                                <select is="emby-select" id="fPlaylistUser" label="播放列表所属用户">
+                                    <option value="">自动使用默认管理员</option>
+                                </select>
+                            </div>
+                            <div class="selectContainer">
+                                <select is="emby-select" id="fMediaTypes" label="媒体类型">
+                                    <option value="Both">电影 + 剧集混合</option>
+                                    <option value="Movie">仅电影</option>
+                                    <option value="Series">仅剧集</option>
+                                </select>
+                            </div>
+                            <div class="inputContainer" id="fMovieRatioWrap">
+                                <input is="emby-input" id="fMovieRatio" type="number" min="0" max="100" label="影剧混合时电影占比 %（50=各半，0=自然比例）" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" id="fCount" type="number" min="1" max="500" label="每批数量（1~500）" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" id="fCooldownDays" type="number" min="0" max="365" label="防重冷却天数（0=不限）" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" id="fMinRating" type="number" step="0.1" min="0" max="10" label="最低评分（0=不限）" />
+                            </div>
+                        </div>
+
+                        <div style="margin-top: 12px;">
+                            <div style="margin-bottom:6px; font-weight:500; font-size:0.92em;">来源媒体库（不勾选表示全部库）</div>
+                            <div id="fLibrariesBox" class="dp-libs"></div>
+                        </div>
+
+                        <div style="margin-top: 14px;">
+                            <label class="checkboxContainer" style="margin:0;">
+                                <input is="emby-checkbox" type="checkbox" id="fEnabled" />
+                                <span>启用此规则（参与每日定时刷新）</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <!-- AI 策展与千人千面 -->
+                    <div class="dp-card">
+                        <div class="dp-card-title">AI 策展与千人千面</div>
+                        <div class="dp-check-list">
+                            <div>
+                                <label class="checkboxContainer" style="margin:0;">
+                                    <input is="emby-checkbox" type="checkbox" id="fUseLlm" />
+                                    <span>启用 LLM 二次精排与每日导语</span>
+                                </label>
+                                <div id="fLlmGlobalWarn" class="dp-warn-inline" style="display:none;">当前未开启全局 LLM，请先切到「LLM 与向量」标签页配置并启用。</div>
+                                <div id="fLlmSubOptions" class="dp-subbox" style="display:none;">
+                                    <div id="fWriteOverviewWrap" style="margin-bottom:10px;">
+                                        <label class="checkboxContainer" style="margin:0;">
+                                            <input is="emby-checkbox" type="checkbox" id="fWriteOverview" />
+                                            <span>将今日主题和导语写入 Emby 合集简介</span>
+                                        </label>
+                                    </div>
+                                    <div class="inputContainer" style="margin-bottom:0;">
+                                        <input is="emby-input" id="fCuratorPrompt" type="text" label="自然语言策展指令（可选）" placeholder="如：偏成人向高口碑电影与剧集，喜欢反转悬疑、科幻与黑色幽默，避开少儿动画" />
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div>
+                                <label class="checkboxContainer" style="margin:0;">
+                                    <input is="emby-checkbox" type="checkbox" id="fEnablePerUser" />
+                                    <span>生成千人千面个人推荐（供 emby-virtual-lib 首页「为你推荐」拉取）</span>
+                                </label>
+                                <div id="fVirtualOnlyHint" class="dp-hint" style="display:none;">VirtualOnly 模式会自动开启千人千面推荐。</div>
+                                <div id="fPerUserSubOptions" class="dp-subbox" style="display:none;">
+                                    <label class="checkboxContainer" style="margin:0;">
+                                        <input is="emby-checkbox" type="checkbox" id="fEnablePerUserLlm" />
+                                        <span>千人千面也启用 LLM 精排（并发 3 路，需开启上方 LLM 开关）</span>
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 折叠：筛选条件 -->
+                    <details id="dpFiltersDetails" class="dp-details">
+                        <summary>筛选条件（年份、流派、标签、已看过滤）</summary>
+                        <div class="dp-details-body">
+                            <div class="dp-grid" style="margin-top:10px;">
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fMinYear" type="number" min="0" max="2100" label="最早年份（0=不限）" />
+                                </div>
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fMaxYear" type="number" min="0" max="2100" label="最晚年份（0=不限）" />
+                                </div>
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fMaxPerLead" type="number" min="0" max="50" label="同主演/导演上限（0=不限）" />
+                                </div>
+                                <div class="selectContainer">
+                                    <select is="emby-select" id="fExcludePlayedUser" label="跳过指定用户已看">
+                                        <option value="">不按观看状态过滤（多用户共享）</option>
+                                    </select>
+                                </div>
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fIncludeGenres" type="text" label="仅包含流派（逗号分隔）" />
+                                </div>
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fExcludeGenres" type="text" label="排除流派（逗号分隔）" />
+                                </div>
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fIncludeTags" type="text" label="仅包含标签（逗号分隔）" />
+                                </div>
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fExcludeTags" type="text" label="排除标签（逗号分隔）" />
+                                </div>
+                                <div class="inputContainer">
+                                    <input is="emby-input" id="fBoostTags" type="text" label="优先加权标签（逗号分隔）" placeholder="如 4K,杜比视界 或 精修字幕" />
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+
+                    <!-- 折叠：算法与高级微调 -->
+                    <details id="dpAdvancedDetails" class="dp-details">
+                        <summary>算法与高级微调（推荐模式、双人交集、多样性、场景预设）</summary>
+                        <div class="dp-details-body">
+                            <div class="dp-grid" style="margin-top:10px;">
+                                <div class="selectContainer">
+                                    <select is="emby-select" id="fSelectionMode" label="推荐算法">
+                                        <option value="SmartTaste">智能口味 SmartTaste（默认推荐）</option>
+                                        <option value="Balanced">均衡分桶 Balanced</option>
+                                        <option value="TopRated">高分优先 TopRated</option>
+                                        <option value="Random">纯随机 Random</option>
+                                    </select>
+                                </div>
+                                <div class="selectContainer">
+                                    <select is="emby-select" id="fLibraryArchetype" label="媒体库场景预设">
+                                        <option value="Auto">自动识别（推荐）</option>
+                                        <option value="Cinema">通用影剧库 (Cinema)</option>
+                                        <option value="Anime">动漫番剧库 (Anime)</option>
+                                        <option value="Documentary">纪录片库 (Documentary)</option>
+                                        <option value="4KShowcase">4K 影音试机库 (4KShowcase)</option>
+                                        <option value="AdultCollector">个人收藏库 (AdultCollector，关闭节日/影展/天气)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div id="fSmartOptionsBox" class="dp-subbox">
+                                <div class="dp-grid">
+                                    <div class="selectContainer">
+                                        <select is="emby-select" id="fProfileUser" label="口味画像来源">
+                                            <option value="">全站多用户聚合 + 协同过滤（默认）</option>
+                                        </select>
+                                    </div>
+                                    <div class="inputContainer">
+                                        <input is="emby-input" id="fDiversity" type="number" step="0.05" min="0" max="0.8" label="多样性强度（0~0.8，默认 0.35）" />
+                                    </div>
+                                    <div class="inputContainer">
+                                        <input is="emby-input" id="fExplorePct" type="number" min="0" max="60" label="探索与遗珠比例 %（0~60，默认 25）" />
+                                    </div>
+                                </div>
+                                <div style="margin-top:10px;">
+                                    <div style="margin-bottom:6px; font-weight:500; font-size:0.9em;">家庭 / 双人观影交集（勾选 2 位及以上用户开启，自动跳过双方已看片）</div>
+                                    <div id="fCoupleUsersBox" class="dp-libs"></div>
+                                </div>
+                            </div>
+
+                            <div class="dp-check-list" style="margin-top:14px;">
+                                <label class="checkboxContainer" style="margin:0;">
+                                    <input is="emby-checkbox" type="checkbox" id="fEnableRichDims" />
+                                    <span>启用多维增强（贝叶斯票数、系列防剧透、追剧收官、解腻槽、工作日 95 分钟轻享、MediaStream 音画等）</span>
+                                </label>
+                                <label class="checkboxContainer" style="margin:0;">
+                                    <input is="emby-checkbox" type="checkbox" id="fAllowRewatch" />
+                                    <span>允许 1~2 个重温槽位（超过 1 年未看的红心经典或 4K 洗版升级）</span>
+                                </label>
+                                <label class="checkboxContainer" style="margin:0;">
+                                    <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />
+                                    <span>按作品去重（同一片子的多版本仅保留最优版本）</span>
+                                </label>
+                            </div>
+                        </div>
+                    </details>
+
+                    <div class="dp-footer-bar">
+                        <button is="emby-button" type="button" class="raised dp-btn-primary" id="btnSaveRule">保存规则</button>
+                        <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnCancelEdit">取消</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ==================== TAB 2: LLM 与向量 ==================== -->
+            <div id="dpPanelLlm" class="dp-panel">
+                <div class="dp-card">
+                    <div class="dp-card-title">全局 LLM 设置</div>
+                    <div class="dp-muted" style="margin-bottom:12px;">支持任意 OpenAI 兼容接口及本地无 Key 的 Ollama。未启用、断网或超时会自动退回纯本地算法。</div>
+
+                    <label class="checkboxContainer" style="margin:0 0 12px 0;">
                         <input is="emby-checkbox" type="checkbox" id="llmEnabled" />
                         <span>启用全局 LLM 语义精排与每日导语</span>
                     </label>
-                    <label class="checkboxContainer" style="margin:0;">
-                        <input is="emby-checkbox" type="checkbox" id="llmEnableEmbeddings" />
-                        <span>启用增量剧情语义向量 (/v1/embeddings，需同时启用全局 LLM，解锁全库策展指令语义直召)</span>
-                    </label>
+
+                    <div id="llmDetailsWrap" style="display:none;">
+                        <div class="dp-grid">
+                            <div class="inputContainer">
+                                <input is="emby-input" id="llmBaseUrl" type="text" autocomplete="off" spellcheck="false" label="API Base URL" placeholder="如 https://api.openai.com 或 http://127.0.0.1:11434" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" id="llmApiKey" type="password" autocomplete="new-password" spellcheck="false" label="API Key（本地无鉴权 Ollama 可留空）" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" id="llmModel" type="text" autocomplete="off" spellcheck="false" label="对话模型 (Model)" placeholder="如 gpt-4o-mini / deepseek-chat" />
+                            </div>
+                            <div class="selectContainer">
+                                <select is="emby-select" id="llmApiStyle" label="接口协议">
+                                    <option value="auto">自动兼容（优先 Chat Completions，失败回退 Responses）</option>
+                                    <option value="chat">Chat Completions (/v1/chat/completions)</option>
+                                    <option value="responses">Responses API (/v1/responses)</option>
+                                </select>
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" id="llmTimeout" type="number" min="15" max="180" label="超时秒数（15~180，默认 90）" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" id="llmRecallMult" type="number" min="2" max="4" label="粗召回倍数（2~4，默认 3）" />
+                            </div>
+                        </div>
+
+                        <div class="dp-subbox">
+                            <label class="checkboxContainer" style="margin:0;">
+                                <input is="emby-checkbox" type="checkbox" id="llmEnableEmbeddings" />
+                                <span>启用增量剧情语义向量 (/v1/embeddings，让策展指令支持全库语义搜索)</span>
+                            </label>
+                            <div id="llmEmbeddingModelWrap" style="display:none; margin-top:10px;">
+                                <div class="inputContainer" style="margin-bottom:0; max-width:420px;">
+                                    <input is="emby-input" id="llmEmbeddingModel" type="text" autocomplete="off" spellcheck="false" label="向量模型（留空默认 text-embedding-3-small）" placeholder="如 text-embedding-3-small / bge-m3" />
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
-                <div id="llmFieldsBox" class="dp-grid">
-                    <div class="inputContainer">
-                        <input is="emby-input" id="llmBaseUrl" type="text" autocomplete="off" spellcheck="false" label="API Base URL" placeholder="如 https://api.openai.com 或 http://127.0.0.1:11434" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="llmApiKey" type="password" autocomplete="new-password" spellcheck="false" label="API Key（本地无鉴权 Ollama 可留空）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="llmModel" type="text" autocomplete="off" spellcheck="false" label="对话模型 (Model)" placeholder="如 gpt-4o-mini / deepseek-chat" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="llmEmbeddingModel" type="text" autocomplete="off" spellcheck="false" label="向量模型（可选，如 text-embedding-3-small / bge-m3）" placeholder="留空默认 text-embedding-3-small" />
-                    </div>
-                    <div class="selectContainer">
-                        <select is="emby-select" id="llmApiStyle" label="接口协议">
-                            <option value="auto">自动兼容（优先 Chat Completions，协议不匹配时回退 Responses）</option>
-                            <option value="chat">OpenAI Chat Completions (/v1/chat/completions)</option>
-                            <option value="responses">OpenAI Responses API (/v1/responses)</option>
-                        </select>
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="llmTimeout" type="number" min="15" max="180" label="超时秒数（15~180，默认 90）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="llmRecallMult" type="number" min="2" max="4" label="粗召回倍数（2~4，默认 3，最多 90 候选）" />
-                    </div>
+
+                <div class="dp-footer-bar">
+                    <button is="emby-button" type="button" class="raised dp-btn-primary" id="btnSaveLlm">保存 LLM 设置</button>
+                    <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnTestLlm">测试连通性</button>
                 </div>
             </div>
 
-            <div class="dp-card">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-                    <div>
-                        <strong>环境与全网外部信号（v6.0 可选，全局共享，离线自动跳过）</strong>
-                        <div class="dp-muted">IMDb 公开票数库与 Open-Meteo 天气均免费免 Key；TMDB Key 解锁每周热播与院线新片前作联动；想看 RSS 支持 Letterboxd / 豆瓣公开订阅。</div>
-                    </div>
-                    <div class="dp-actions">
-                        <button is="emby-button" type="button" class="raised" id="btnTestExternal">测试天气 / TMDB / 想看 RSS</button>
-                    </div>
-                </div>
-                <div style="display:flex; flex-wrap:wrap; gap:18px; margin-bottom:10px;">
+            <!-- ==================== TAB 3: 外部信号 ==================== -->
+            <div id="dpPanelExternal" class="dp-panel">
+                <div class="dp-card">
+                    <div class="dp-card-title">IMDb 官方票数库（免费免 Key）</div>
                     <label class="checkboxContainer" style="margin:0;">
                         <input is="emby-checkbox" type="checkbox" id="extEnableImdb" />
-                        <span>启用 IMDb 官方免费票数库（每周流式过滤本地 ID，零 Key，贝叶斯评分更精准）</span>
+                        <span>启用 IMDb 公开票数库（每周流式下载并只保留本地库命中的条目，用来防 10 分虚高）</span>
                     </label>
+                </div>
+
+                <div class="dp-card">
+                    <div class="dp-card-title">本地实时天气（Open-Meteo，免费免 Key）</div>
                     <label class="checkboxContainer" style="margin:0;">
                         <input is="emby-checkbox" type="checkbox" id="extWeatherEnabled" />
-                        <span>启用本地实时天气氛围（Open-Meteo，雨夜悬疑/寒冬治愈/晴夏冒险）</span>
+                        <span>根据当天天气调整片单氛围（雨夜悬疑、寒冬治愈、晴夏冒险）</span>
                     </label>
+                    <div id="extWeatherFields" class="dp-grid" style="display:none; margin-top:12px;">
+                        <div class="inputContainer">
+                            <input is="emby-input" id="extWeatherLoc" type="text" label="城市名称（用于导语）" placeholder="如 上海 / 北京" />
+                        </div>
+                        <div class="inputContainer">
+                            <input is="emby-input" id="extWeatherLat" type="text" label="纬度 (Latitude)" placeholder="如 31.23" />
+                        </div>
+                        <div class="inputContainer">
+                            <input is="emby-input" id="extWeatherLon" type="text" label="经度 (Longitude)" placeholder="如 121.47" />
+                        </div>
+                    </div>
+                </div>
+
+                <div class="dp-card">
+                    <div class="dp-card-title">TMDB 热播与院线前作联动（可选）</div>
+                    <div class="inputContainer" style="max-width:520px;">
+                        <input is="emby-input" id="extTmdbKey" type="password" autocomplete="new-password" spellcheck="false" label="TMDB API Key / v4 Token（留空关闭）" />
+                    </div>
                     <label class="checkboxContainer" style="margin:0;">
                         <input is="emby-checkbox" type="checkbox" id="extEnableTheatrical" />
-                        <span>启用院线热映/将映前作联动（需填写 TMDB Key）</span>
+                        <span>院线正在上映或即将上映续集时，联动推荐片库里的前作</span>
                     </label>
                 </div>
-                <div class="dp-grid">
-                    <div class="inputContainer">
-                        <input is="emby-input" id="extWeatherLoc" type="text" label="城市名称（用于导语展示）" placeholder="如 上海 / 北京 / 深圳" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="extWeatherLat" type="text" label="纬度 (Latitude)" placeholder="如 31.23" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="extWeatherLon" type="text" label="经度 (Longitude)" placeholder="如 121.47" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="extTmdbKey" type="password" autocomplete="new-password" spellcheck="false" label="TMDB API Key / Token（可选）" placeholder="留空不启用" />
-                    </div>
-                    <div class="inputContainer" style="grid-column: 1 / -1;">
-                        <input is="emby-input" id="extWatchlistRss" type="text" autocomplete="off" spellcheck="false" label="外部想看清单 RSS 地址（可选，逗号分隔，如 Letterboxd / 豆瓣 RSS）" placeholder="如 https://letterboxd.com/<user>/rss/" />
-                    </div>
-                </div>
-            </div>
 
-            <div class="dp-card">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
-                    <strong>已配置的精选规则</strong>
-                    <div class="dp-actions">
-                        <button is="emby-button" type="button" class="raised button-submit" id="btnSaveAll">保存配置</button>
-                        <button is="emby-button" type="button" class="raised" id="btnRunAll">立即刷新全部</button>
-                        <button is="emby-button" type="button" class="raised" id="btnForceAll">全部强制换一批</button>
-                    </div>
-                </div>
-                <div id="dpRulesList"></div>
-                <div id="dpEmptyHint" class="dp-muted" style="display:none; padding:12px 0;">
-                    暂无规则。点击上方「+ 每日电影精选」「+ 每日剧集精选」或「+ 自定义规则」快速创建，保存后即可自动按 Emby 计划任务每日轮换。
-                </div>
-            </div>
-
-            <div id="dpEditorCard" class="dp-card dp-editor">
-                <div id="dpEditorTitle" class="dp-editor-title">编辑规则</div>
-
-                <div class="dp-grid">
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fName" type="text" label="规则 / 目标合集(播放列表)名称" required="required" />
-                        <div class="fieldDescription">将自动创建或同步此名称的 Emby 合集 / 播放列表</div>
-                    </div>
-                    <div class="selectContainer">
-                        <select is="emby-select" id="fOutputType" label="输出载体">
-                            <option value="BoxSet">Emby 合集 (BoxSet，推荐，全员可见)</option>
-                            <option value="Playlist">Emby 播放列表 (Playlist)</option>
-                            <option value="VirtualOnly">仅千人千面接口 (VirtualOnly，零污染，供 emby-virtual-lib 调用)</option>
-                        </select>
-                    </div>
-                    <div class="selectContainer">
-                        <select is="emby-select" id="fMediaTypes" label="媒体类型">
-                            <option value="Movie">仅电影 (Movie)</option>
-                            <option value="Series">仅剧集 (Series)</option>
-                            <option value="Both">电影 + 剧集混合</option>
-                        </select>
-                    </div>
-                    <div class="selectContainer">
-                        <select is="emby-select" id="fSelectionMode" label="推荐算法">
-                            <option value="SmartTaste">智能口味混排 SmartTaste（推荐：四族软饱和 + 协同过滤 + 贝叶斯评分 + MMR）</option>
-                            <option value="Balanced">均衡分桶 Balanced（高分/加权/探索分桶随机）</option>
-                            <option value="TopRated">高分优先 TopRated（贝叶斯评分优先并轻微轮换）</option>
-                            <option value="Random">纯随机盲盒 Random（符合条件池内均匀随机）</option>
-                        </select>
-                    </div>
-                    <div class="selectContainer">
-                        <select is="emby-select" id="fLibraryArchetype" label="媒体库场景预设 (Archetype)">
-                            <option value="Auto">自动识别（推荐：自动适配影剧/动漫/纪录片/4K/收藏库）</option>
-                            <option value="Cinema">通用影剧库 (Cinema)</option>
-                            <option value="Anime">动漫番剧库 (Anime)</option>
-                            <option value="Documentary">纪录片库 (Documentary)</option>
-                            <option value="4KShowcase">4K 杜比视界影音试机库 (4KShowcase)</option>
-                            <option value="AdultCollector">个人番号/收藏库 (AdultCollector，关闭影展/节日等无关信号)</option>
-                        </select>
-                    </div>
-                </div>
-
-                <div style="margin: 12px 0;">
-                    <div style="margin-bottom:6px; font-weight:500;">来源媒体库（不勾选 = 全部媒体库）</div>
-                    <div id="fLibrariesBox" class="dp-libs"></div>
-                </div>
-
-                <div class="dp-grid">
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fCount" type="number" min="1" max="500" label="每批数量（1~500）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fCooldownDays" type="number" min="0" max="365" label="防重冷却天数（0~365，0=不限）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fMinRating" type="number" step="0.1" min="0" max="10" label="最低评分（0~10，0=不限）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fMaxPerLead" type="number" min="0" max="50" label="同主演/导演上限（0~50，0=不限）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fMinYear" type="number" min="0" max="2100" label="最早年份（0=不限）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fMaxYear" type="number" min="0" max="2100" label="最晚年份（0=不限）" />
-                    </div>
-                </div>
-
-                <div class="dp-grid">
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fIncludeGenres" type="text" label="仅包含流派（逗号分隔，留空不限）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fExcludeGenres" type="text" label="排除流派（逗号分隔）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fIncludeTags" type="text" label="仅包含标签（逗号分隔，留空不限）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fExcludeTags" type="text" label="排除标签（逗号分隔）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fBoostTags" type="text" label="优先加权标签（可选，逗号分隔）" />
-                        <div class="fieldDescription">如 4K,杜比视界 或 LTX-中字,精修字幕；在均衡分桶中获优先配额</div>
-                    </div>
-                    <div class="selectContainer">
-                        <select is="emby-select" id="fExcludePlayedUser" label="跳过指定用户已看影片（可选）">
-                            <option value="">不按观看状态过滤（多用户共享推荐）</option>
-                        </select>
-                    </div>
-                    <div class="selectContainer" id="fPlaylistUserWrap">
-                        <select is="emby-select" id="fPlaylistUser" label="播放列表所属用户（仅 Playlist 模式）">
-                            <option value="">自动使用默认管理员</option>
-                        </select>
-                    </div>
-                </div>
-
-                <div id="fSmartOptionsBox" class="dp-grid" style="margin: 10px 0; padding: 10px 12px; border-radius: 6px; background: rgba(82,181,75,0.08); border: 1px solid rgba(82,181,75,0.22);">
-                    <div class="selectContainer">
-                        <select is="emby-select" id="fProfileUser" label="SmartTaste 口味画像来源">
-                            <option value="">全站多用户聚合画像 + 协同过滤（推荐）</option>
-                        </select>
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fMovieRatio" type="number" min="0" max="100" label="影剧混合时电影占比 %（50=各半，0=自然比例）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fDiversity" type="number" step="0.05" min="0" max="0.8" label="MMR 多样性强度（0~0.8，默认 0.35）" />
-                    </div>
-                    <div class="inputContainer">
-                        <input is="emby-input" id="fExplorePct" type="number" min="0" max="60" label="冷门遗珠 / 探索槽位 %（0~60，默认 25%）" />
-                    </div>
-                    <div style="grid-column: 1 / -1;">
-                        <div style="margin-bottom:6px; font-weight:500;">家庭 / 双人观影黄金交集（可选：勾选 2 位及以上用户，自动算双方未看共同最爱；不勾选或仅勾 1 人则关闭）</div>
-                        <div id="fCoupleUsersBox" class="dp-libs"></div>
-                    </div>
-                </div>
-
-                <div style="margin: 10px 0; padding: 10px 12px; border-radius: 6px; background: rgba(59,130,246,0.08); border: 1px solid rgba(59,130,246,0.22);">
-                    <div style="display:flex; flex-wrap:wrap; gap:18px; margin-bottom:10px;">
-                        <label class="checkboxContainer" style="margin:0;">
-                            <input is="emby-checkbox" type="checkbox" id="fUseLlm" />
-                            <span>启用 LLM 语义精排与今日策展导语（需开启上方全局 LLM）</span>
-                        </label>
-                        <label class="checkboxContainer" style="margin:0;">
-                            <input is="emby-checkbox" type="checkbox" id="fWriteOverview" />
-                            <span>将今日微主题与专栏导语写入合集简介 (BoxSet Overview)</span>
-                        </label>
-                    </div>
+                <div class="dp-card">
+                    <div class="dp-card-title">外部想看清单 RSS（可选）</div>
                     <div class="inputContainer" style="margin-bottom:0;">
-                        <input is="emby-input" id="fCuratorPrompt" type="text" label="自然语言策展指令 / 今日调性偏好（可选）" placeholder="如：偏成人向高口碑电影与剧集，喜欢反转悬疑、科幻、黑色幽默与年代质感，避开低龄少儿动画" />
+                        <input is="emby-input" id="extWatchlistRss" type="text" autocomplete="off" spellcheck="false" label="RSS 地址（多个用逗号分隔，支持 Letterboxd / 豆瓣，自动跳过看过）" placeholder="如 https://letterboxd.com/yourname/rss/" />
                     </div>
                 </div>
 
-                <div style="display:flex; flex-wrap:wrap; gap:18px; margin: 12px 0 16px 0;">
-                    <label class="checkboxContainer">
-                        <input is="emby-checkbox" type="checkbox" id="fEnabled" />
-                        <span>启用此规则（参与定时任务每日刷新）</span>
-                    </label>
-                    <label class="checkboxContainer">
-                        <input is="emby-checkbox" type="checkbox" id="fEnablePerUser" />
-                        <span>生成千人千面个人推荐（零污染缓存，供 emby-virtual-lib「为你推荐」按用户动态拉取）</span>
-                    </label>
-                    <label class="checkboxContainer">
-                        <input is="emby-checkbox" type="checkbox" id="fEnablePerUserLlm" />
-                        <span>千人千面个人推荐也启用 LLM 语义精排（默认开启，并发 3 路）</span>
-                    </label>
-                    <label class="checkboxContainer">
-                        <input is="emby-checkbox" type="checkbox" id="fEnableRichDims" />
-                        <span>启用 v6.0 四族软饱和全维度增强（贝叶斯评分/IMDb票数/院线前作/情绪解腻/95分钟轻享/剧集收官/全集里程碑/双厨桥接/口味双生子/真MediaStream音画等）</span>
-                    </label>
-                    <label class="checkboxContainer">
-                        <input is="emby-checkbox" type="checkbox" id="fAllowRewatch" />
-                        <span>允许 1~2 个「久违重温 / 4K洗版重温」槽位（超过 1 年未重看或洗版升级的红心经典）</span>
-                    </label>
-                    <label class="checkboxContainer">
-                        <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />
-                        <span>按作品去重（同一电影/剧集的多版本仅保留最优版本）</span>
-                    </label>
+                <div class="dp-footer-bar">
+                    <button is="emby-button" type="button" class="raised dp-btn-primary" id="btnSaveExternal">保存外部信号</button>
+                    <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnTestExternal">测试外部信号</button>
                 </div>
-
-                <div class="dp-actions">
-                    <button is="emby-button" type="button" class="raised button-submit" id="btnApplyRule">确定并应用到列表</button>
-                    <button is="emby-button" type="button" class="raised" id="btnCancelEdit">取消</button>
-                </div>
-            </div>
-
-            <div class="dp-muted" style="margin-top: 8px;">
-                提示：可在 Emby 后台「计划任务 → Daily Picks」中自定义每日刷新时间（默认每天 04:00），也可随时点上方按钮手动触发。
             </div>
         </div>
     </div>
