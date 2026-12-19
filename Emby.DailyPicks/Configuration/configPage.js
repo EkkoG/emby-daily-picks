@@ -300,7 +300,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
             exclSel.innerHTML = '<option value="">不按观看状态过滤（多用户共享）</option>';
             plSel.innerHTML = '<option value="">自动使用默认管理员</option>';
-            profSel.innerHTML = '<option value="">全站多用户聚合 + 协同过滤（默认）</option>';
+            profSel.innerHTML = '<option value="">全站所有用户（默认）</option>';
 
             users.forEach(function (u) {
                 var o1 = document.createElement('option');
@@ -701,7 +701,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     else { hasErr = true; lines.push('想看 RSS 失败：' + (resp.WatchlistError || '未知错误')); }
                 }
                 showBanner(lines.join('\n'), hasErr);
-                toast('外部信号检测完成');
+                toast('联网数据测试完成');
             }).catch(function (err) {
                 setBusy(false);
                 toast('检测请求失败: ' + (err && err.message ? err.message : err));
@@ -814,7 +814,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (isBusy) return;
             var snapshot = currentConfig.Llm;
             currentConfig.Llm = readLlmSettingsFromDom();
-            persistConfig('LLM 设置已保存').catch(function () {
+            persistConfig('AI 设置已保存').catch(function () {
                 currentConfig.Llm = snapshot;
             });
         });
@@ -825,7 +825,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (isBusy) return;
             var snapshot = currentConfig.External;
             currentConfig.External = readExternalSettingsFromDom();
-            persistConfig('外部信号设置已保存').catch(function () {
+            persistConfig('联网数据设置已保存').catch(function () {
                 currentConfig.External = snapshot;
             });
         });
