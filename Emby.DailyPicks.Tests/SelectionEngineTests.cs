@@ -1113,5 +1113,25 @@ namespace Emby.DailyPicks.Tests
             Assert.Equal(string.Empty, Emby.DailyPicks.Services.ExternalSignalsClient.ExtractFranchiseStem("The"));
             Assert.Equal(string.Empty, Emby.DailyPicks.Services.ExternalSignalsClient.ExtractFranchiseStem("Up"));
         }
+
+        [Fact]
+        public void EmbyNative_BacklogFreshnessCurve_RescuesForgottenHoardedItems()
+        {
+            var now = new DateTime(2026, 12, 19, 12, 0, 0, DateTimeKind.Utc);
+            var justAdded = new CandidateItem { InternalId = 1, DateCreatedUtc = now.AddDays(-2) };
+            var rampDay10 = new CandidateItem { InternalId = 2, DateCreatedUtc = now.AddDays(-10) };
+            var backlogDay30 = new CandidateItem { InternalId = 3, DateCreatedUtc = now.AddDays(-30) };
+            var oldDay240 = new CandidateItem { InternalId = 4, DateCreatedUtc = now.AddDays(-240) };
+
+            var fJust = SmartRecommender.ComputeEmbyBacklogFreshness(justAdded, now);
+            var fRamp = SmartRecommender.ComputeEmbyBacklogFreshness(rampDay10, now);
+            var fBacklog = SmartRecommender.ComputeEmbyBacklogFreshness(backlogDay30, now);
+            var fOld = SmartRecommender.ComputeEmbyBacklogFreshness(oldDay240, now);
+
+            Assert.Equal(0.32, fJust, 3);
+            Assert.True(fRamp > fJust && fRamp < fBacklog);
+            Assert.True(fBacklog > 0.90 && fBacklog <= 1.0);
+            Assert.True(fOld >= 0.20 && fOld < fBacklog);
+        }
     }
 }

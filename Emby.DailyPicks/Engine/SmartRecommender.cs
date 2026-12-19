@@ -423,7 +423,7 @@ namespace Emby.DailyPicks.Engine
             var (tasteP5, tasteP95) = ComputeQuantiles(rawTasteArr, 0.05, 0.95);
             var tasteSpan = Math.Max(0.12, tasteP95 - tasteP5);
 
-            var dustyCutoff = nowUtc.AddDays(-180);
+            var dustyCutoff = nowUtc.AddDays(-120);
             var weather = externalContext?.Weather;
             var tmdbTrending = externalContext?.TmdbTrendingKeys;
             var theatrical = externalContext?.Theatrical;
@@ -495,12 +495,9 @@ namespace Emby.DailyPicks.Engine
                 var avSpecBonus = rich ? Math.Min(avWeight, Math.Max(0.0, item.QualitySpecScore) * avWeight) : 0.0;
                 var quality = Clamp01(normRating * 0.80 + boostBonus + avSpecBonus + (item.OverviewLength >= 30 ? 0.04 : 0.0));
 
-                var freshness = 0.25;
-                if (item.DateCreatedUtc.HasValue)
-                {
-                    var ageDays = Math.Max(0.0, (nowUtc - item.DateCreatedUtc.Value).TotalDays);
-                    freshness = Math.Exp(-ageDays * Math.Log(2.0) / 60.0);
-                }
+                // Emby-native backlog rescue curve:
+                // avoids duplicating Emby's own home "Latest" 0-7d shelf and peaks on 14-120d forgotten backlog
+                var freshness = ComputeEmbyBacklogFreshness(item, nowUtc);
 
                 // Orthogonal signal accumulators
                 double contPos = 0.0, contNeg = 0.0;
@@ -697,15 +694,24 @@ namespace Emby.DailyPicks.Engine
                             }
                         }
 
-                        // Completed bingeable miniseries (Ended & <= 10 episodes on weekend/holiday)
-                        if (cal != null && cal.PreferLongRuntime &&
-                            string.Equals(item.MediaType, "Series", StringComparison.OrdinalIgnoreCase) &&
+                        // Completed bingeable miniseries (Ended & <= 16 episodes: stronger on weekends for <=10ep, also helpful on weekdays!)
+                        if (string.Equals(item.MediaType, "Series", StringComparison.OrdinalIgnoreCase) &&
                             string.Equals(item.SeriesStatus, "Ended", StringComparison.OrdinalIgnoreCase) &&
-                            item.TotalEpisodeCount >= 3 && item.TotalEpisodeCount <= 10 &&
+                            item.TotalEpisodeCount >= 3 && item.TotalEpisodeCount <= 16 &&
                             normRating >= 0.55)
                         {
-                            ctxPos += 0.09;
-                            item.SignalHits.Add(new SignalHit { Code = "completed_miniseries", Family = SignalFamily.Context, Delta = 0.09, Label = $"周末可一气呵成的完结短剧({item.TotalEpisodeCount}集)" });
+                            var isWeekendSprint = cal != null && cal.PreferLongRuntime && item.TotalEpisodeCount <= 10;
+                            var delta = isWeekendSprint ? 0.09 : 0.05;
+                            ctxPos += delta;
+                            item.SignalHits.Add(new SignalHit
+                            {
+                                Code = "completed_miniseries",
+                                Family = SignalFamily.Context,
+                                Delta = delta,
+                                Label = isWeekendSprint
+                                    ? $"周末可一气呵成的完结短剧({item.TotalEpisodeCount}集)"
+                                    : $"已完结可放心开追的短剧({item.TotalEpisodeCount}集)",
+                            });
                         }
 
                         // Theatrical Now-Playing / Upcoming Prequel Link!
@@ -803,7 +809,7 @@ namespace Emby.DailyPicks.Engine
                         isPaletteCleanser = true;
                     }
 
-                    // Dusty Gems (in library >= 180d, 0 plays, high quality)
+                    // Dusty Gems (in library >= 120d, 0 plays, high quality)
                     if (plays == 0 && item.DateCreatedUtc.HasValue && item.DateCreatedUtc.Value <= dustyCutoff && normRating >= 0.55)
                     {
                         item.IsDustyGem = true;
@@ -1072,6 +1078,23 @@ namespace Emby.DailyPicks.Engine
 
         private static readonly Dictionary<string, double> EmptyVec =
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Emby-native backlog freshness curve:
+        /// - 0..7d newly downloaded items get 0.32 so Daily Picks does not duplicate Emby's own "Latest" shelf.
+        /// - 7..14d ramps smoothly from 0.32 to 1.0.
+        /// - 14..120d peaks at 1.0..0.85 to rescue forgotten hoarded items that slipped off "Latest".
+        /// - &gt;120d decays smoothly while handing off unwatched gems to DustyGem.
+        /// </summary>
+        internal static double ComputeEmbyBacklogFreshness(CandidateItem item, DateTime nowUtc)
+        {
+            if (item == null || !item.DateCreatedUtc.HasValue) return 0.25;
+            var ageDays = Math.Max(0.0, (nowUtc - item.DateCreatedUtc.Value).TotalDays);
+            if (ageDays <= 7.0) return 0.32;
+            if (ageDays < 14.0) return 0.32 + (ageDays - 7.0) / 7.0 * 0.68;
+            if (ageDays <= 120.0) return 1.0 - (ageDays - 14.0) / 106.0 * 0.15;
+            return Math.Max(0.20, 0.85 * Math.Exp(-(ageDays - 120.0) / 180.0));
+        }
 
         private static double SoftCapPos(double x, double maxCap)
         {
