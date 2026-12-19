@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Emby.DailyPicks.Configuration;
 using Emby.DailyPicks.Engine;
+using Emby.DailyPicks.Services;
 using Xunit;
 
 namespace Emby.DailyPicks.Tests
@@ -1341,6 +1342,470 @@ namespace Emby.DailyPicks.Tests
                 nowUtcOverride: now);
             Assert.Single(resB.Selected);
             Assert.Equal(202, resB.Selected[0].InternalId);
+        }
+
+        [Fact]
+        public void LlmLibraryTools_EnforcesUserIsolation_AndEnablesExtraPoolPicks()
+        {
+            var now = new DateTime(2026, 12, 19, 12, 0, 0, DateTimeKind.Utc);
+            var recalled = new CandidateItem
+            {
+                InternalId = 101,
+                Name = "冰血暴",
+                MediaType = "Movie",
+                ProductionYear = 1996,
+                CommunityRating = 8.1,
+                VoteCount = 3000,
+                Genres = new List<string> { "犯罪", "惊悚" },
+                People = new List<string> { "乔尔·科恩", "弗兰西斯·麦克多蒙德" },
+                Tags = new List<string> { "智能淘片：科恩兄弟招牌冬夜悲喜剧" },
+                OverviewSnippet = "冰天雪地里的绑架案意外失控。",
+                DedupKey = "tmdbm:275",
+            };
+            var hiddenGem = new CandidateItem
+            {
+                InternalId = 202,
+                Name = "银翼杀手2049",
+                MediaType = "Movie",
+                ProductionYear = 2017,
+                CommunityRating = 8.3,
+                VoteCount = 12000,
+                RuntimeMinutes = 164,
+                Genres = new List<string> { "科幻", "悬疑" },
+                People = new List<string> { "丹尼斯·维伦纽瓦", "瑞恩·高斯林" },
+                Tags = new List<string> { "科幻经典" },
+                OverviewSnippet = "复制人警探揭开尘封三十年的秘密。",
+                DedupKey = "tmdbm:335984",
+            };
+            var forbiddenItem = new CandidateItem
+            {
+                InternalId = 999,
+                Name = "其他用户专属片",
+                MediaType = "Movie",
+                ProductionYear = 2024,
+                CommunityRating = 9.0,
+                Genres = new List<string> { "科幻" },
+                DedupKey = "tmdbm:999999",
+            };
+            var watchedReal = new CandidateItem
+            {
+                InternalId = 301,
+                Name = "降临",
+                MediaType = "Movie",
+                ProductionYear = 2016,
+                Genres = new List<string> { "科幻", "剧情" },
+                DedupKey = "tmdbm:329865",
+            };
+            var watchedManual = new CandidateItem
+            {
+                InternalId = 302,
+                Name = "爱在午夜降临前",
+                MediaType = "Movie",
+                ProductionYear = 2013,
+                Genres = new List<string> { "爱情" },
+                DedupKey = "tmdbm:132344",
+            };
+            var otherUserWatched = new CandidateItem
+            {
+                InternalId = 303,
+                Name = "别人看过的秘密片",
+                MediaType = "Movie",
+                ProductionYear = 2020,
+                Genres = new List<string> { "剧情" },
+                DedupKey = "tmdbm:303",
+            };
+
+            var history = new RuleHistory
+            {
+                LastDate = "2026-12-18",
+                LastTheme = "冬夜冷峻悬疑",
+                RecentKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["tmdbm:329865"] = "2026-12-15",
+                },
+            };
+
+            var session = new LlmLibraryToolSession(
+                eligiblePool: new List<CandidateItem> { recalled, hiddenGem },
+                recalledCandidates: new List<CandidateItem> { recalled },
+                profileContextItems: new List<CandidateItem> { recalled, hiddenGem, watchedReal, watchedManual, otherUserWatched, forbiddenItem },
+                interactions: new List<UserInteraction>
+                {
+                    new UserInteraction { UserId = "u1", ItemInternalId = 301, Played = true, IsManualMarked = false, IsFavorite = true, LastPlayedDateUtc = now.AddDays(-2) },
+                    new UserInteraction { UserId = "u1", ItemInternalId = 302, Played = true, IsManualMarked = true, LastPlayedDateUtc = now.AddDays(-1) },
+                    new UserInteraction { UserId = "u2", ItemInternalId = 303, Played = true, IsManualMarked = false, LastPlayedDateUtc = now.AddHours(-3) },
+                },
+                scopedUserIds: new[] { "u1" },
+                prevHistory: history,
+                todayLocal: now.Date,
+                nowUtcOverride: now);
+
+            // 1. search_library finds hiddenGem outside recalled shortlist, never exposes forbiddenItem
+            var searchOut = session.Execute("search_library", "{\"query\":\"维伦纽瓦\",\"media_type\":\"Movie\"}");
+            Assert.Contains("202", searchOut);
+            Assert.Contains("银翼杀手2049", searchOut);
+            Assert.DoesNotContain("999", searchOut);
+            Assert.Equal(1, session.DiscoveredCount);
+
+            // 2. get_item_detail returns full tags including SmartDiscover reason, blocks forbiddenItem
+            var detailOk = session.Execute("get_item_detail", "{\"id\":101}");
+            Assert.Contains("智能淘片：科恩兄弟招牌冬夜悲喜剧", detailOk);
+            var detailBlocked = session.Execute("get_item_detail", "{\"id\":999}");
+            Assert.Contains("error", detailBlocked);
+
+            // 3. get_user_watch_history isolates strictly to u1 and separates real_watched vs manual_marked
+            var realHist = session.Execute("get_user_watch_history", "{\"category\":\"real_watched\"}");
+            Assert.Contains("降临", realHist);
+            Assert.DoesNotContain("爱在午夜降临前", realHist);
+            Assert.DoesNotContain("别人看过的秘密片", realHist);
+
+            var manualHist = session.Execute("get_user_watch_history", "{\"category\":\"manual_marked\"}");
+            Assert.Contains("爱在午夜降临前", manualHist);
+            Assert.DoesNotContain("\"title\":\"降临\"", manualHist);
+
+            // 4. get_recent_recommendations resolves title & last_theme
+            var recOut = session.Execute("get_recent_recommendations", "{\"days\":14}");
+            Assert.Contains("冬夜冷峻悬疑", recOut);
+            Assert.Contains("降临", recOut);
+
+            // 5. ParseAndValidate accepts tool-discovered hiddenGem (202) and rejects forbiddenItem (999)
+            var rule = new PickRule { Name = "每日精选", MediaTypes = "Movie", Count = 2 };
+            var curated = LlmCurator.ParseAndValidate(
+                "{\"theme\":\"冬夜科幻与犯罪\",\"editorial\":\"今晚两部高分佳作。\",\"picks\":[{\"id\":202,\"reason\":\"维伦纽瓦科幻神作\"},{\"id\":101,\"reason\":\"冬夜必看\"},{\"id\":999,\"reason\":\"越权测试\"}]}",
+                rule,
+                new List<CandidateItem> { recalled },
+                targetCount: 2,
+                extraEligibleCandidates: session.EligiblePool);
+            Assert.NotNull(curated);
+            Assert.Equal(new long[] { 202, 101 }, curated.Selected.Select(x => x.InternalId).ToArray());
+        }
+
+        [Fact]
+        public void LlmClient_ToolJsonSerialization_AndParsing_ChatAndResponses()
+        {
+            var session = new LlmLibraryToolSession(
+                new List<CandidateItem>(),
+                new List<CandidateItem>(),
+                new List<CandidateItem>(),
+                new List<UserInteraction>(),
+                null,
+                null,
+                new DateTime(2026, 12, 19));
+
+            var defs = session.GetToolDefinitions();
+            Assert.Equal(7, defs.Count);
+
+            var chatTools = LlmClient.BuildChatToolsJson(defs);
+            var parsedChatTools = LlmCurator.MiniJson.Parse(chatTools) as List<object>;
+            Assert.NotNull(parsedChatTools);
+            Assert.Equal(7, parsedChatTools.Count);
+
+            var respTools = LlmClient.BuildResponsesToolsJson(defs);
+            Assert.Contains("\"strict\":false", respTools);
+            var parsedRespTools = LlmCurator.MiniJson.Parse(respTools) as List<object>;
+            Assert.NotNull(parsedRespTools);
+            Assert.Equal(7, parsedRespTools.Count);
+
+            // Reasoning model temperature guard
+            Assert.False(LlmClient.SupportsCustomTemperature("gpt-6.3-astra"));
+            Assert.False(LlmClient.SupportsCustomTemperature("o3-mini"));
+            Assert.False(LlmClient.SupportsCustomTemperature("deepseek/deepseek-reasoner"));
+            Assert.True(LlmClient.SupportsCustomTemperature("gpt-4o-mini"));
+
+            // Chat Completions tool_calls extraction (including non-string object arguments from Ollama/vLLM)
+            var chatJson = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"search_library\",\"arguments\":{\"query\":\"科幻\"}}}]}}]}";
+            var (cText, cCalls) = LlmClient.ExtractChatAssistantTurn(chatJson, round: 1);
+            Assert.Equal(string.Empty, cText);
+            Assert.Single(cCalls);
+            Assert.Equal("call_1", cCalls[0].CallId);
+            Assert.Equal("search_library", cCalls[0].Name);
+            Assert.Contains("科幻", cCalls[0].ArgumentsJson);
+
+            // Responses API skips reasoning/refusal items and parses function_call + message output_text cleanly
+            var respJson = "{\"output\":[{\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"{\\\"draft\\\":1}\"}]},{\"type\":\"function_call\",\"call_id\":\"fc_9\",\"name\":\"get_item_detail\",\"arguments\":\"{\\\"id\\\":101}\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"theme\\\":\\\"真正文\\\"}\"}]}]}";
+            var (rText, rCalls) = LlmClient.ExtractResponsesAssistantTurn(respJson, round: 2);
+            Assert.Equal("{\"theme\":\"真正文\"}", rText);
+            Assert.Single(rCalls);
+            Assert.Equal("fc_9", rCalls[0].CallId);
+            Assert.Equal("get_item_detail", rCalls[0].Name);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task LlmClient_CompleteWithToolsAsync_MultiTurn_AndFallback()
+        {
+            var listener = new System.Net.HttpListener();
+            var port = 0;
+            using (var sock = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+            {
+                sock.Start();
+                port = ((System.Net.IPEndPoint)sock.LocalEndpoint).Port;
+            }
+
+            var prefix = $"http://127.0.0.1:{port}/";
+            listener.Prefixes.Add(prefix);
+            listener.Start();
+
+            var capturedBodies = new List<string>();
+            var rejectToolsMode = false;
+            var serverTask = System.Threading.Tasks.Task.Run(async () =>
+            {
+                var turn = 0;
+                while (listener.IsListening)
+                {
+                    System.Net.HttpListenerContext ctx;
+                    try
+                    {
+                        ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+
+                    string reqBody;
+                    using (var reader = new System.IO.StreamReader(ctx.Request.InputStream, System.Text.Encoding.UTF8))
+                    {
+                        reqBody = await reader.ReadToEndAsync().ConfigureAwait(false);
+                    }
+
+                    capturedBodies.Add(reqBody);
+                    turn++;
+
+                    string respJson;
+                    var statusCode = 200;
+                    if (rejectToolsMode && reqBody.Contains("\"tools\""))
+                    {
+                        statusCode = 400;
+                        respJson = "{\"error\":\"tools not supported\"}";
+                    }
+                    else if (!rejectToolsMode && turn == 1)
+                    {
+                        respJson = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"search_library\",\"arguments\":\"{\\\"query\\\":\\\"科幻\\\"}\"}}]}}]}";
+                    }
+                    else
+                    {
+                        respJson = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"theme\\\":\\\"星际漫游\\\",\\\"editorial\\\":\\\"导语\\\",\\\"picks\\\":[{\\\"id\\\":101,\\\"reason\\\":\\\"好片\\\"}]}\"}}]}";
+                    }
+
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(respJson);
+                    ctx.Response.StatusCode = statusCode;
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                    ctx.Response.Close();
+                }
+            });
+
+            try
+            {
+                var settings = new LlmSettings
+                {
+                    Enabled = true,
+                    ApiBaseUrl = prefix.TrimEnd('/'),
+                    Model = "test-model",
+                    ApiStyle = "chat",
+                    TimeoutSeconds = 20,
+                    EnableTools = true,
+                };
+                var defs = new List<LlmToolDefinition>
+                {
+                    new LlmToolDefinition { Name = "search_library", Description = "search", ParametersJson = "{\"type\":\"object\",\"properties\":{}}" },
+                };
+
+                // Case 1: 2-turn tool loop completes and keeps tools attached on final forced round (maxRounds=2)
+                var toolCallsExecuted = 0;
+                var res = await LlmClient.CompleteWithToolsAsync(
+                    settings,
+                    "sys",
+                    "usr",
+                    defs,
+                    (name, args) => { toolCallsExecuted++; return "{\"items\":[{\"id\":101}]}"; },
+                    System.Threading.CancellationToken.None,
+                    maxRounds: 2);
+
+                Assert.True(res.Success);
+                Assert.True(res.UsedTools);
+                Assert.Equal(2, res.ToolRounds);
+                Assert.Equal(1, toolCallsExecuted);
+                Assert.Contains("星际漫游", res.Content);
+                Assert.Equal(2, capturedBodies.Count);
+                // Verify round 2 (forced final) still includes "tools", sets tool_choice="none", and matches tool_call_id
+                Assert.Contains("\"tools\"", capturedBodies[1]);
+                Assert.Contains("\"tool_choice\":\"none\"", capturedBodies[1]);
+                Assert.Contains("\"tool_call_id\":\"tc_1\"", capturedBodies[1]);
+
+                // Case 2: Endpoint rejects tools with HTTP 400 on round 1 -> auto falls back to single-shot with fallbackSystemPrompt
+                rejectToolsMode = true;
+                capturedBodies.Clear();
+                var resFallback = await LlmClient.CompleteWithToolsAsync(
+                    settings,
+                    "TOOL_SYS_PROMPT",
+                    "TOOL_USR_PROMPT",
+                    defs,
+                    (name, args) => "{}",
+                    System.Threading.CancellationToken.None,
+                    maxRounds: 3,
+                    fallbackSystemPrompt: "PLAIN_FALLBACK_SYS",
+                    fallbackUserPrompt: "PLAIN_FALLBACK_USR");
+
+                Assert.True(resFallback.Success);
+                Assert.False(resFallback.UsedTools);
+                Assert.Contains("星际漫游", resFallback.Content);
+                Assert.Contains("PLAIN_FALLBACK_SYS", capturedBodies[capturedBodies.Count - 1]);
+                Assert.DoesNotContain("TOOL_SYS_PROMPT", capturedBodies[capturedBodies.Count - 1]);
+            }
+            finally
+            {
+                listener.Stop();
+                listener.Close();
+                try { await serverTask; } catch { }
+            }
+        }
+
+        [Fact]
+        public void LlmLibraryTools_v61_NewTools_CoupleIsolation_BayesianRank_AndWhitelist()
+        {
+            var now = new DateTime(2026, 12, 19, 12, 0, 0, DateTimeKind.Utc);
+            var anchorRecalled = new CandidateItem
+            {
+                InternalId = 10,
+                Name = "沙丘",
+                MediaType = "Movie",
+                ProductionYear = 2021,
+                CommunityRating = 8.0,
+                VoteCount = 12000,
+                EffectiveRating = 8.0,
+                Genres = new List<string> { "科幻", "冒险" },
+                People = new List<string> { "丹尼斯·维伦纽瓦" },
+                TmdbKeywords = new List<string> { "desert", "prophecy" },
+                Region = "美国",
+                FranchiseKey = "dune",
+                FranchiseName = "沙丘",
+                FranchiseOrder = 1,
+                SignalHits = new List<SignalHit> { new SignalHit { Code = "TASTE", Label = "高度契合科幻口味", Delta = 0.25 } },
+            };
+            var unscoredAnchorCopy = anchorRecalled.ShallowCloneForScoring();
+            unscoredAnchorCopy.EffectiveRating = null;
+            unscoredAnchorCopy.SignalHits = new List<SignalHit>();
+
+            var dune2 = new CandidateItem
+            {
+                InternalId = 11,
+                Name = "沙丘2",
+                MediaType = "Movie",
+                ProductionYear = 2024,
+                CommunityRating = 8.5,
+                VoteCount = 9000,
+                Genres = new List<string> { "科幻", "冒险" },
+                People = new List<string> { "丹尼斯·维伦纽瓦" },
+                TmdbKeywords = new List<string> { "desert", "prophecy" },
+                Region = "美国",
+                FranchiseKey = "dune",
+                FranchiseName = "沙丘",
+                FranchiseOrder = 2,
+                DateCreatedUtc = now.AddDays(-2),
+                Tags = new List<string> { "智能淘片：史诗科幻续作" },
+            };
+            var oneVoteJunk = new CandidateItem
+            {
+                InternalId = 12,
+                Name = "一票满分水片",
+                MediaType = "Movie",
+                ProductionYear = 2024,
+                CommunityRating = 10.0,
+                VoteCount = 1,
+                Genres = new List<string> { "科幻" },
+                Region = "美国",
+            };
+            var unseenByTools = new CandidateItem
+            {
+                InternalId = 99,
+                Name = "未被工具查到的随机片",
+                MediaType = "Movie",
+                ProductionYear = 2020,
+                CommunityRating = 7.2,
+                VoteCount = 500,
+                Genres = new List<string> { "恐怖" },
+            };
+
+            var corpus = SmartRecommender.BuildSharedCorpus(new List<CandidateItem> { anchorRecalled, dune2, oneVoteJunk, unseenByTools }, includeRegion: true);
+
+            // 1. ResolveRuleScopedUserIds precedence: CoupleUserIds (>=2) ignores stale ProfileUserId
+            var coupleRule = new PickRule { ProfileUserId = "u1", CoupleUserIds = "u2,u3" };
+            var scoped = DailyPicksService.ResolveRuleScopedUserIds(coupleRule);
+            Assert.NotNull(scoped);
+            Assert.Contains("u2", scoped);
+            Assert.Contains("u3", scoped);
+            Assert.DoesNotContain("u1", scoped);
+
+            // 2. SelectionEngine EligiblePool excludes couplePlayedIds in Couple Mode
+            var sel = SelectionEngine.SelectDailyItems(
+                new PickRule { Name = "双人", MediaTypes = "Movie", Count = 2, CoupleUserIds = "u2,u3", SelectionMode = "SmartTaste" },
+                new List<CandidateItem> { anchorRecalled, dune2, oneVoteJunk },
+                null,
+                now.Date,
+                forceRotate: true,
+                interactions: new List<UserInteraction>
+                {
+                    new UserInteraction { UserId = "u2", ItemInternalId = 10, Played = true },
+                },
+                profileContextItems: new List<CandidateItem> { anchorRecalled, dune2, oneVoteJunk },
+                nowUtcOverride: now);
+            Assert.DoesNotContain(sel.EligiblePool, c => c.InternalId == 10);
+
+            // 3. LlmLibraryToolSession: fail-closed on empty non-null scope, preserves recalled SignalHits, Bayesian rank beats 1-vote junk
+            var emptyScoped = new LlmLibraryToolSession(
+                new List<CandidateItem> { unscoredAnchorCopy, dune2, oneVoteJunk, unseenByTools },
+                new List<CandidateItem> { anchorRecalled },
+                new List<CandidateItem> { anchorRecalled, dune2, oneVoteJunk },
+                new List<UserInteraction> { new UserInteraction { UserId = "u1", ItemInternalId = 10, Played = true } },
+                scopedUserIds: Array.Empty<string>(),
+                prevHistory: null,
+                todayLocal: now.Date,
+                nowUtcOverride: now,
+                sharedCorpus: corpus,
+                discoveryBoostTag: "智能淘片");
+            Assert.Contains("\"count\":0", emptyScoped.Execute("get_user_watch_history", "{\"category\":\"all\"}"));
+
+            // get_item_detail preserves scored recalled SignalHits (not overwritten by unscored EligiblePool copy)
+            var detail = emptyScoped.Execute("get_item_detail", "{\"id\":10}");
+            Assert.Contains("高度契合科幻口味", detail);
+
+            // search_library ranks 8.5/9000-vote dune2 ABOVE 10.0/1-vote junk via Bayesian calibration
+            var search = emptyScoped.Execute("search_library", "{\"genre\":\"科幻\",\"limit\":5}");
+            var idxDune2 = search.IndexOf("\"id\":11", StringComparison.Ordinal);
+            var idxJunk = search.IndexOf("\"id\":12", StringComparison.Ordinal);
+            Assert.True(idxDune2 >= 0 && idxJunk >= 0 && idxDune2 < idxJunk);
+
+            // find_similar_in_library finds dune2 as top match for anchor 10
+            var simOut = emptyScoped.Execute("find_similar_in_library", "{\"id\":10,\"limit\":3}");
+            Assert.Contains("\"id\":11", simOut);
+            Assert.Contains("丹尼斯·维伦纽瓦", simOut);
+
+            // get_library_overview exposes genre/region counts and discovery_pick flag
+            var ovOut = emptyScoped.Execute("get_library_overview", "{}");
+            Assert.Contains("\"discovery_pick\":true", ovOut);
+            Assert.Contains("\"科幻\"", ovOut);
+
+            // get_franchise_status shows dune 1 & 2 ordered
+            var frOut = emptyScoped.Execute("get_franchise_status", "{\"id\":10}");
+            Assert.Contains("\"order\":1", frOut);
+            Assert.Contains("\"order\":2", frOut);
+
+            // GetDiscoveredCandidates whitelist contains tool-surfaced 11 & 12, NEVER unseen 99
+            var discoveredIds = emptyScoped.GetDiscoveredCandidates().Select(x => x.InternalId).ToHashSet();
+            Assert.Contains(11L, discoveredIds);
+            Assert.DoesNotContain(99L, discoveredIds);
+
+            // BuildUserPrompt(compactForTools: true) strips overview clutter
+            var compactPrompt = LlmCurator.BuildUserPrompt(
+                new PickRule { Name = "测试", MediaTypes = "Movie", Count = 1 },
+                new List<CandidateItem> { new CandidateItem { InternalId = 1, Name = "测试片", OverviewSnippet = "这是一段很长的剧情简介" } },
+                null,
+                now.Date,
+                1,
+                compactForTools: true);
+            Assert.DoesNotContain("这是一段很长的剧情简介", compactPrompt);
         }
     }
 }

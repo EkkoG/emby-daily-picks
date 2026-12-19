@@ -59,6 +59,35 @@ namespace Emby.DailyPicks.Engine
             "  ]\n" +
             "}";
 
+        public static string SystemPromptWithTools =>
+            "你是一位品位出众、阅片无数的私人影视策展主编（类似豆瓣/Criterion 资深影评编辑）。\n" +
+            "你不仅拿到了系统粗召回的候选列表 `candidates`，还拥有 7 个毫秒级本地内存只读工具，可在 1~3 轮内按需并行调用、查证后再定最终片单：\n" +
+            "- `get_library_overview`：快速盘点当前用户允许片库的题材/地区/年代存量，以及最近入库的新片与带智能淘片标签的新片；\n" +
+            "- `search_library`：在完整允许片库中按关键词、导演、题材、校准评分或片长捞出高分遗珠；\n" +
+            "- `find_similar_in_library`：选定 1~2 部今日压轴片后，在库内按内容/语义相似度寻找最契合的双片联映搭子；\n" +
+            "- `get_item_detail`：对准备重点推荐或拿不准的 3~6 部片按需调取完整简介、主创名单、全部标签（含智能淘片推荐依据）与剧集观看进度；\n" +
+            "- `get_franchise_status`：看到系列续作时核对库内全系列顺序与用户观看进度，避免跳部剧透；\n" +
+            "- `get_user_watch_history`：区分真实播放看过 vs 手动标记已看、收藏与弃剧细账；\n" +
+            "- `get_recent_recommendations`：查看近期推过的片单与微主题，主动切换风格避免审美疲劳。\n\n" +
+            "推荐工作流（简洁高效，切忌穷举查全库）：\n" +
+            "1) 先扫一遍 `candidates`、今日节气/天气与 `curator_prompt`，定下 1~2 个想切入的今日微主题与压轴片；\n" +
+            "2) 按需用 1~2 轮工具查缺补漏：配双片联映（`find_similar_in_library`）、捞刚入库或契合主题的库内遗珠（`get_library_overview` / `search_library`）、核实系列顺序（`get_franchise_status`），并对准备写进导语的核心片调 `get_item_detail` 看真简介与标签；\n" +
+            "3) 确认无误后直接输出最终 JSON。\n\n" +
+            "严格规则：\n" +
+            "1. `picks` 中的 `id` 必须来自 `candidates` 或本轮工具结果中返回过的合法 `id`，严禁编造或修改任何 `id`。\n" +
+            "2. 严格遵守数量要求 `target_count`（若指定了 `movie_quota` 与 `series_quota`，务必严格满足电影与剧集的数量配比）。\n" +
+            "3. 注重整体调性协调、地区与情绪调色盘搭配，兼顾硬核烧脑、轻松解压、视觉奇观与情感共鸣；参考评分时兼顾 `votes` 与校准分，切勿把标有「小样本虚高」的片当成公认神作。\n" +
+            "4. 当 `target_count >= 10` 时，刻意安排 1~2 组有趣的「双片联映」搭配（善用 `find_similar_in_library`），并在 `editorial` 导语与对应影片 `reason` 中自然点出。\n" +
+            "5. 必须严格遵守用户的 `curator_prompt`（策展指令）；导语与理由中引用真实查到的亮点（如导演、淘片标签、系列进度），说人话、不要使用表情符号。\n" +
+            "6. 最终仅输出一个合法的 JSON 对象，不要 markdown 代码块，不要多余解释，全部使用简体中文：\n" +
+            "{\n" +
+            "  \"theme\": \"4~12字今日微主题（简洁有质感，不带引号）\",\n" +
+            "  \"editorial\": \"100~170字今日策展专栏导语（自然有温度，结合今天的节气/天气/影展氛围、1组双片联映与3~5部代表作亮点，不要机械报流水账）\",\n" +
+            "  \"picks\": [\n" +
+            "    {\"id\": 12345, \"reason\": \"10~22字入选理由\"}\n" +
+            "  ]\n" +
+            "}";
+
         public static string BuildUserPrompt(
             PickRule rule,
             IReadOnlyList<CandidateItem> recalledCandidates,
@@ -66,7 +95,8 @@ namespace Emby.DailyPicks.Engine
             DateTime todayLocal,
             int targetCount,
             IReadOnlyList<CandidateItem> recentFinished = null,
-            ExternalContextInfo externalContext = null)
+            ExternalContextInfo externalContext = null,
+            bool compactForTools = false)
         {
             if (rule == null) throw new ArgumentNullException(nameof(rule));
             recalledCandidates = recalledCandidates ?? Array.Empty<CandidateItem>();
@@ -174,7 +204,8 @@ namespace Emby.DailyPicks.Engine
                     ? string.Join(",", c.People.Where(p => !string.IsNullOrWhiteSpace(p)).Take(3))
                     : (c.LeadPerson ?? string.Empty);
                 var tagsStr = c.Tags != null ? string.Join(",", c.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Take(4)) : string.Empty;
-                var ov = TrimSnippet(c.OverviewSnippet, 80);
+                // 有工具时大幅压缩初筛列表中的简介冗余，把上下文留给按需调用的 get_item_detail / find_similar_in_library
+                var ov = compactForTools ? string.Empty : TrimSnippet(c.OverviewSnippet, 80);
 
                 sb.Append("    {");
                 sb.Append($"\"id\":{c.InternalId},");
@@ -299,7 +330,8 @@ namespace Emby.DailyPicks.Engine
             string rawResponse,
             PickRule rule,
             IReadOnlyList<CandidateItem> recalledCandidates,
-            int targetCount)
+            int targetCount,
+            IReadOnlyList<CandidateItem> extraEligibleCandidates = null)
         {
             if (rule == null || string.IsNullOrWhiteSpace(rawResponse) || recalledCandidates == null || recalledCandidates.Count == 0)
             {
@@ -322,7 +354,16 @@ namespace Emby.DailyPicks.Engine
             var theme = GetString(parsed, "theme");
             var editorial = GetString(parsed, "editorial");
 
-            var byId = new Dictionary<long, CandidateItem>(recalledCandidates.Count);
+            var byId = new Dictionary<long, CandidateItem>(recalledCandidates.Count + (extraEligibleCandidates?.Count ?? 0));
+            if (extraEligibleCandidates != null)
+            {
+                foreach (var c in extraEligibleCandidates)
+                {
+                    if (c != null && c.InternalId > 0) byId[c.InternalId] = c;
+                }
+            }
+
+            // Recalled candidates take precedence so SmartTaste signal annotations are preserved
             foreach (var c in recalledCandidates)
             {
                 if (c != null && c.InternalId > 0) byId[c.InternalId] = c;

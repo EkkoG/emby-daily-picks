@@ -22,6 +22,8 @@ namespace Emby.DailyPicks.Services
         public string EndpointUsed { get; set; } = string.Empty;
         public string Error { get; set; } = string.Empty;
         public int StatusCode { get; set; }
+        public bool UsedTools { get; set; }
+        public int ToolRounds { get; set; }
     }
 
     /// <summary>
@@ -164,6 +166,594 @@ namespace Emby.DailyPicks.Services
             }
 
             return new LlmCallResult { Success = false, StatusCode = lastStatus, Error = lastError };
+        }
+
+        /// <summary>
+        /// Bounded multi-turn read-only tool-calling completion supporting both Chat Completions (/v1/chat/completions)
+        /// and Responses API (/v1/responses). Always keeps tools attached on the final forced round for strict
+        /// Anthropic/Bedrock/Gemini/OpenAI-Responses protocol compliance, and automatically falls back to single-shot
+        /// CompleteAsync if the endpoint rejects tool definitions on round 1.
+        /// </summary>
+        public static async Task<LlmCallResult> CompleteWithToolsAsync(
+            LlmSettings settings,
+            string systemPrompt,
+            string userPrompt,
+            IReadOnlyList<LlmToolDefinition> tools,
+            Func<string, string, string> executeTool,
+            CancellationToken cancellationToken,
+            int maxRounds = 5,
+            string fallbackSystemPrompt = null,
+            string fallbackUserPrompt = null)
+        {
+            var fbSys = string.IsNullOrWhiteSpace(fallbackSystemPrompt) ? systemPrompt : fallbackSystemPrompt;
+            var fbUsr = string.IsNullOrWhiteSpace(fallbackUserPrompt) ? userPrompt : fallbackUserPrompt;
+            if (tools == null || tools.Count == 0 || executeTool == null)
+            {
+                return await CompleteAsync(settings, fbSys, fbUsr, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (settings == null)
+            {
+                return new LlmCallResult { Success = false, Error = "未配置 LLM" };
+            }
+
+            if (!TryValidateBaseUrl(settings.ApiBaseUrl, out var baseUri, out var valErr))
+            {
+                return new LlmCallResult { Success = false, Error = string.IsNullOrEmpty(valErr) ? "未配置 LLM" : valErr };
+            }
+
+            if (!await ValidateResolvedHostAsync(baseUri.Host, blockPrivateAndLoopback: false).ConfigureAwait(false))
+            {
+                return new LlmCallResult { Success = false, Error = "目标域名解析到不安全的云元数据或零地址" };
+            }
+
+            var model = string.IsNullOrWhiteSpace(settings.Model) ? "gpt-4o-mini" : settings.Model.Trim();
+            var style = (settings.ApiStyle ?? "auto").Trim().ToLowerInvariant();
+            var apiKey = (settings.ApiKey ?? string.Empty).Trim();
+            var perTurnTimeoutSec = Math.Max(15, Math.Min(180, settings.TimeoutSeconds > 0 ? settings.TimeoutSeconds : 90));
+            var totalBudgetSec = Math.Max(perTurnTimeoutSec + 30, Math.Min(210, perTurnTimeoutSec * 2));
+            var boundedMaxRounds = Math.Max(2, Math.Min(6, maxRounds));
+
+            var path = baseUri.AbsolutePath.TrimEnd('/');
+            var attempts = new List<(string Mode, string Url)>();
+            if (style == "responses" || path.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
+            {
+                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
+            }
+            else if (style == "chat" || path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            {
+                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
+            }
+            else
+            {
+                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
+                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
+            }
+
+            string lastError = string.Empty;
+            var lastStatus = 0;
+            var shouldFallbackSingleShot = false;
+
+            foreach (var (mode, url) in attempts)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (res, rejectedProtocol) = mode == "responses"
+                    ? await RunResponsesToolLoopAsync(url, apiKey, model, systemPrompt, userPrompt, tools, executeTool, perTurnTimeoutSec, totalBudgetSec, boundedMaxRounds, cancellationToken).ConfigureAwait(false)
+                    : await RunChatToolLoopAsync(url, apiKey, model, systemPrompt, userPrompt, tools, executeTool, perTurnTimeoutSec, totalBudgetSec, boundedMaxRounds, cancellationToken).ConfigureAwait(false);
+
+                if (res.Success)
+                {
+                    return res;
+                }
+
+                lastStatus = res.StatusCode;
+                lastError = $"[{mode} {SanitizeUrl(url)}] {SanitizeError(res.Error, apiKey)}";
+                if (rejectedProtocol || res.StatusCode == 400 || res.StatusCode == 422 || string.Equals(res.Error, "模型未返回有效文本内容", StringComparison.Ordinal))
+                {
+                    shouldFallbackSingleShot = true;
+                }
+
+                if (!rejectedProtocol && !ShouldFallbackToAlternateStyle(res.StatusCode))
+                {
+                    break;
+                }
+            }
+
+            // Gracefully fall back to single-shot CompleteAsync with non-tool prompt whenever tools were rejected or multi-turn tool schema failed
+            if (shouldFallbackSingleShot)
+            {
+                return await CompleteAsync(settings, fbSys, fbUsr, cancellationToken).ConfigureAwait(false);
+            }
+
+            return new LlmCallResult { Success = false, StatusCode = lastStatus, Error = lastError };
+        }
+
+        private const int MaxParallelToolCallsPerTurn = 4;
+
+        internal static bool SupportsCustomTemperature(string model)
+        {
+            if (string.IsNullOrWhiteSpace(model)) return true;
+            var m = model.Trim().ToLowerInvariant();
+            var slash = m.LastIndexOf('/');
+            if (slash >= 0 && slash < m.Length - 1) m = m.Substring(slash + 1);
+            if (m.StartsWith("o1", StringComparison.Ordinal) ||
+                m.StartsWith("o3", StringComparison.Ordinal) ||
+                m.StartsWith("o4", StringComparison.Ordinal) ||
+                m.StartsWith("gpt-5", StringComparison.Ordinal) ||
+                m.StartsWith("gpt-6", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (m.Contains("reasoner") || m.Contains("reasoning") || m.Contains("-thinking") || m.Contains("_thinking"))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsTemperatureRejectedError(int statusCode, string responseText)
+        {
+            if (statusCode != 400 && statusCode != 422) return false;
+            return !string.IsNullOrEmpty(responseText) &&
+                   responseText.IndexOf("temperature", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static async Task<(LlmCallResult Result, bool RejectedOnFirstRound)> RunChatToolLoopAsync(
+            string url,
+            string apiKey,
+            string model,
+            string systemPrompt,
+            string userPrompt,
+            IReadOnlyList<LlmToolDefinition> tools,
+            Func<string, string, string> executeTool,
+            int perTurnTimeoutSec,
+            int totalBudgetSec,
+            int maxRounds,
+            CancellationToken callerCt)
+        {
+            var toolsArrayJson = BuildChatToolsJson(tools);
+            var messagesJson = new List<string>
+            {
+                $"{{\"role\":\"system\",\"content\":{LlmCurator.JsonString(systemPrompt)}}}",
+                $"{{\"role\":\"user\",\"content\":{LlmCurator.JsonString(userPrompt)}}}"
+            };
+
+            var deadlineUtc = DateTime.UtcNow.AddSeconds(totalBudgetSec);
+            var usedTools = false;
+            var rounds = 0;
+            var includeTemp = SupportsCustomTemperature(model);
+
+            for (var round = 0; round < maxRounds; round++)
+            {
+                callerCt.ThrowIfCancellationRequested();
+                var remainingSec = (deadlineUtc - DateTime.UtcNow).TotalSeconds;
+                if (remainingSec < 8)
+                {
+                    return (new LlmCallResult { Success = false, EndpointUsed = SanitizeUrl(url), Error = "工具调用总超时" }, false);
+                }
+
+                var isFinalForced = (round == maxRounds - 1) || (round > 0 && remainingSec < 30);
+                if (isFinalForced)
+                {
+                    messagesJson.Add($"{{\"role\":\"user\",\"content\":{LlmCurator.JsonString("库内深查阶段已结束，请不要再调用任何工具，立即严格输出最终 JSON 对象。")}}}");
+                }
+
+                string BuildBody(bool withTemp)
+                {
+                    var tempPart = withTemp ? "\"temperature\":0.65," : string.Empty;
+                    var toolChoice = isFinalForced ? "\"none\"" : "\"auto\"";
+                    return "{"
+                        + $"\"model\":{LlmCurator.JsonString(model)},"
+                        + tempPart
+                        + $"\"tools\":{toolsArrayJson},"
+                        + $"\"tool_choice\":{toolChoice},"
+                        + $"\"messages\":[{string.Join(",", messagesJson)}]"
+                        + "}";
+                }
+
+                var turnSec = Math.Max(8, (int)Math.Min(perTurnTimeoutSec, remainingSec));
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(callerCt))
+                {
+                    cts.CancelAfter(TimeSpan.FromSeconds(turnSec));
+                    var (ok, statusCode, text) = await SendJsonPostAsync(url, apiKey, BuildBody(includeTemp), cts.Token, callerCt).ConfigureAwait(false);
+                    if (!ok && includeTemp && IsTemperatureRejectedError(statusCode, text))
+                    {
+                        includeTemp = false;
+                        (ok, statusCode, text) = await SendJsonPostAsync(url, apiKey, BuildBody(false), cts.Token, callerCt).ConfigureAwait(false);
+                    }
+
+                    if (!ok)
+                    {
+                        var rejectedFirst = round == 0 && ShouldFallbackToAlternateStyle(statusCode);
+                        return (
+                            new LlmCallResult { Success = false, StatusCode = statusCode, EndpointUsed = SanitizeUrl(url), Error = $"HTTP {statusCode}: {TrimErr(text)}" },
+                            rejectedFirst);
+                    }
+
+                    rounds++;
+                    var (assistantText, toolCalls) = ExtractChatAssistantTurn(text, round);
+                    if (toolCalls.Count == 0 || isFinalForced)
+                    {
+                        if (string.IsNullOrWhiteSpace(assistantText))
+                        {
+                            return (new LlmCallResult { Success = false, StatusCode = statusCode, EndpointUsed = SanitizeUrl(url), Error = "模型未返回有效文本内容" }, false);
+                        }
+
+                        return (new LlmCallResult
+                        {
+                            Success = true,
+                            StatusCode = statusCode,
+                            EndpointUsed = SanitizeUrl(url),
+                            Content = assistantText.Trim(),
+                            UsedTools = usedTools,
+                            ToolRounds = rounds,
+                        }, false);
+                    }
+
+                    usedTools = true;
+                    messagesJson.Add(BuildChatAssistantToolCallMessageJson(assistantText, toolCalls));
+
+                    for (var i = 0; i < toolCalls.Count; i++)
+                    {
+                        var call = toolCalls[i];
+                        string toolOutput;
+                        if (i >= MaxParallelToolCallsPerTurn)
+                        {
+                            toolOutput = "{\"status\":\"skipped\",\"message\":\"单轮工具调用数量超限，请分批或直接输出最终 JSON\"}";
+                        }
+                        else
+                        {
+                            toolOutput = executeTool(call.Name, call.ArgumentsJson) ?? "{}";
+                        }
+
+                        messagesJson.Add(
+                            $"{{\"role\":\"tool\",\"tool_call_id\":{LlmCurator.JsonString(call.CallId)},\"content\":{LlmCurator.JsonString(toolOutput)}}}");
+                    }
+                }
+            }
+
+            return (new LlmCallResult { Success = false, EndpointUsed = SanitizeUrl(url), Error = "工具调用超过最大轮数" }, false);
+        }
+
+        private static async Task<(LlmCallResult Result, bool RejectedOnFirstRound)> RunResponsesToolLoopAsync(
+            string url,
+            string apiKey,
+            string model,
+            string systemPrompt,
+            string userPrompt,
+            IReadOnlyList<LlmToolDefinition> tools,
+            Func<string, string, string> executeTool,
+            int perTurnTimeoutSec,
+            int totalBudgetSec,
+            int maxRounds,
+            CancellationToken callerCt)
+        {
+            var toolsArrayJson = BuildResponsesToolsJson(tools);
+            var inputItemsJson = new List<string>
+            {
+                $"{{\"role\":\"user\",\"content\":{LlmCurator.JsonString(userPrompt)}}}"
+            };
+
+            var deadlineUtc = DateTime.UtcNow.AddSeconds(totalBudgetSec);
+            var usedTools = false;
+            var rounds = 0;
+
+            for (var round = 0; round < maxRounds; round++)
+            {
+                callerCt.ThrowIfCancellationRequested();
+                var remainingSec = (deadlineUtc - DateTime.UtcNow).TotalSeconds;
+                if (remainingSec < 8)
+                {
+                    return (new LlmCallResult { Success = false, EndpointUsed = SanitizeUrl(url), Error = "工具调用总超时" }, false);
+                }
+
+                var isFinalForced = (round == maxRounds - 1) || (round > 0 && remainingSec < 30);
+                if (isFinalForced)
+                {
+                    inputItemsJson.Add($"{{\"role\":\"user\",\"content\":{LlmCurator.JsonString("库内深查阶段已结束，请不要再调用任何工具，立即严格输出最终 JSON 对象。")}}}");
+                }
+
+                var toolChoice = isFinalForced ? "\"none\"" : "\"auto\"";
+                var body = "{"
+                    + $"\"model\":{LlmCurator.JsonString(model)},"
+                    + $"\"instructions\":{LlmCurator.JsonString(systemPrompt)},"
+                    + $"\"tools\":{toolsArrayJson},"
+                    + $"\"tool_choice\":{toolChoice},"
+                    + $"\"input\":[{string.Join(",", inputItemsJson)}]"
+                    + "}";
+
+                var turnSec = Math.Max(8, (int)Math.Min(perTurnTimeoutSec, remainingSec));
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(callerCt))
+                {
+                    cts.CancelAfter(TimeSpan.FromSeconds(turnSec));
+                    var (ok, statusCode, text) = await SendJsonPostAsync(url, apiKey, body, cts.Token, callerCt).ConfigureAwait(false);
+                    if (!ok)
+                    {
+                        var rejectedFirst = round == 0 && ShouldFallbackToAlternateStyle(statusCode);
+                        return (
+                            new LlmCallResult { Success = false, StatusCode = statusCode, EndpointUsed = SanitizeUrl(url), Error = $"HTTP {statusCode}: {TrimErr(text)}" },
+                            rejectedFirst);
+                    }
+
+                    rounds++;
+                    var (assistantText, toolCalls) = ExtractResponsesAssistantTurn(text, round);
+                    if (toolCalls.Count == 0 || isFinalForced)
+                    {
+                        if (string.IsNullOrWhiteSpace(assistantText))
+                        {
+                            return (new LlmCallResult { Success = false, StatusCode = statusCode, EndpointUsed = SanitizeUrl(url), Error = "模型未返回有效文本内容" }, false);
+                        }
+
+                        return (new LlmCallResult
+                        {
+                            Success = true,
+                            StatusCode = statusCode,
+                            EndpointUsed = SanitizeUrl(url),
+                            Content = assistantText.Trim(),
+                            UsedTools = usedTools,
+                            ToolRounds = rounds,
+                        }, false);
+                    }
+
+                    usedTools = true;
+                    foreach (var call in toolCalls)
+                    {
+                        var safeArgs = string.IsNullOrWhiteSpace(call.ArgumentsJson) ? "{}" : call.ArgumentsJson;
+                        inputItemsJson.Add(
+                            $"{{\"type\":\"function_call\",\"call_id\":{LlmCurator.JsonString(call.CallId)},\"name\":{LlmCurator.JsonString(call.Name)},\"arguments\":{LlmCurator.JsonString(safeArgs)}}}");
+                    }
+
+                    for (var i = 0; i < toolCalls.Count; i++)
+                    {
+                        var call = toolCalls[i];
+                        string toolOutput;
+                        if (i >= MaxParallelToolCallsPerTurn)
+                        {
+                            toolOutput = "{\"status\":\"skipped\",\"message\":\"单轮工具调用数量超限，请分批或直接输出最终 JSON\"}";
+                        }
+                        else
+                        {
+                            toolOutput = executeTool(call.Name, call.ArgumentsJson) ?? "{}";
+                        }
+
+                        inputItemsJson.Add(
+                            $"{{\"type\":\"function_call_output\",\"call_id\":{LlmCurator.JsonString(call.CallId)},\"output\":{LlmCurator.JsonString(toolOutput)}}}");
+                    }
+                }
+            }
+
+            return (new LlmCallResult { Success = false, EndpointUsed = SanitizeUrl(url), Error = "工具调用超过最大轮数" }, false);
+        }
+
+        internal static string BuildChatToolsJson(IReadOnlyList<LlmToolDefinition> tools)
+        {
+            var sb = new StringBuilder(1024);
+            sb.Append('[');
+            for (var i = 0; i < tools.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var t = tools[i];
+                sb.Append("{\"type\":\"function\",\"function\":{");
+                sb.Append($"\"name\":{LlmCurator.JsonString(t.Name)},");
+                sb.Append($"\"description\":{LlmCurator.JsonString(t.Description)},");
+                sb.Append($"\"parameters\":{(string.IsNullOrWhiteSpace(t.ParametersJson) ? "{\"type\":\"object\",\"properties\":{}}" : t.ParametersJson)}");
+                sb.Append("}}");
+            }
+
+            sb.Append(']');
+            return sb.ToString();
+        }
+
+        internal static string BuildResponsesToolsJson(IReadOnlyList<LlmToolDefinition> tools)
+        {
+            // OpenAI Responses API defaults FunctionTool.strict to true (requiring additionalProperties:false & all props required).
+            // Explicitly emit "strict":false so optional tool arguments work across official OpenAI & compatible proxies.
+            var sb = new StringBuilder(1024);
+            sb.Append('[');
+            for (var i = 0; i < tools.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var t = tools[i];
+                sb.Append("{\"type\":\"function\",");
+                sb.Append($"\"name\":{LlmCurator.JsonString(t.Name)},");
+                sb.Append($"\"description\":{LlmCurator.JsonString(t.Description)},");
+                sb.Append("\"strict\":false,");
+                sb.Append($"\"parameters\":{(string.IsNullOrWhiteSpace(t.ParametersJson) ? "{\"type\":\"object\",\"properties\":{}}" : t.ParametersJson)}");
+                sb.Append('}');
+            }
+
+            sb.Append(']');
+            return sb.ToString();
+        }
+
+        private static string BuildChatAssistantToolCallMessageJson(string assistantText, IReadOnlyList<LlmToolCallRequest> toolCalls)
+        {
+            var sb = new StringBuilder(512);
+            sb.Append("{\"role\":\"assistant\",\"content\":");
+            sb.Append(string.IsNullOrEmpty(assistantText) ? "null" : LlmCurator.JsonString(assistantText));
+            sb.Append(",\"tool_calls\":[");
+            for (var i = 0; i < toolCalls.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var c = toolCalls[i];
+                sb.Append("{\"id\":").Append(LlmCurator.JsonString(c.CallId));
+                sb.Append(",\"type\":\"function\",\"function\":{\"name\":");
+                sb.Append(LlmCurator.JsonString(c.Name));
+                sb.Append(",\"arguments\":");
+                sb.Append(LlmCurator.JsonString(string.IsNullOrWhiteSpace(c.ArgumentsJson) ? "{}" : c.ArgumentsJson));
+                sb.Append("}}");
+            }
+
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        internal static string SerializeJsonValue(object val)
+        {
+            if (val == null) return "null";
+            if (val is string s) return LlmCurator.JsonString(s);
+            if (val is bool b) return b ? "true" : "false";
+            if (val is int i) return i.ToString(CultureInfo.InvariantCulture);
+            if (val is long l) return l.ToString(CultureInfo.InvariantCulture);
+            if (val is double d) return double.IsNaN(d) || double.IsInfinity(d) ? "null" : d.ToString("G", CultureInfo.InvariantCulture);
+            if (val is float f) return float.IsNaN(f) || float.IsInfinity(f) ? "null" : f.ToString("G", CultureInfo.InvariantCulture);
+            if (val is Dictionary<string, object> dict)
+            {
+                var sb = new StringBuilder(128);
+                sb.Append('{');
+                var first = true;
+                foreach (var kv in dict)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append(LlmCurator.JsonString(kv.Key)).Append(':').Append(SerializeJsonValue(kv.Value));
+                }
+
+                sb.Append('}');
+                return sb.ToString();
+            }
+
+            if (val is List<object> list)
+            {
+                var sb = new StringBuilder(64);
+                sb.Append('[');
+                for (var idx = 0; idx < list.Count; idx++)
+                {
+                    if (idx > 0) sb.Append(',');
+                    sb.Append(SerializeJsonValue(list[idx]));
+                }
+
+                sb.Append(']');
+                return sb.ToString();
+            }
+
+            return LlmCurator.JsonString(Convert.ToString(val, CultureInfo.InvariantCulture) ?? string.Empty);
+        }
+
+        private static string ExtractArgumentsJson(object rawArgs)
+        {
+            if (rawArgs is string s)
+            {
+                return string.IsNullOrWhiteSpace(s) ? "{}" : s;
+            }
+
+            if (rawArgs is Dictionary<string, object> || rawArgs is List<object>)
+            {
+                return SerializeJsonValue(rawArgs);
+            }
+
+            return "{}";
+        }
+
+        private static string ExtractChatMessageContent(object contentObj)
+        {
+            if (contentObj is string s) return s;
+            if (contentObj is List<object> parts)
+            {
+                var sb = new StringBuilder();
+                foreach (var partObj in parts)
+                {
+                    if (partObj is string ps && !string.IsNullOrEmpty(ps))
+                    {
+                        sb.Append(ps);
+                    }
+                    else if (partObj is Dictionary<string, object> part)
+                    {
+                        var ptype = part.TryGetValue("type", out var ptObj) && ptObj is string pt ? pt : string.Empty;
+                        if (string.IsNullOrEmpty(ptype) ||
+                            string.Equals(ptype, "text", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(ptype, "output_text", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (part.TryGetValue("text", out var txtObj) && txtObj is string txt && !string.IsNullOrEmpty(txt))
+                            {
+                                sb.Append(txt);
+                            }
+                        }
+                    }
+                }
+
+                return sb.ToString();
+            }
+
+            return string.Empty;
+        }
+
+        internal static (string Content, List<LlmToolCallRequest> ToolCalls) ExtractChatAssistantTurn(string json, int round = 0)
+        {
+            var calls = new List<LlmToolCallRequest>();
+            var root = LlmCurator.MiniJson.Parse(json) as Dictionary<string, object>;
+            if (root == null) return (string.Empty, calls);
+            if (!root.TryGetValue("choices", out var choicesObj) || !(choicesObj is List<object> choices) || choices.Count == 0)
+            {
+                return (string.Empty, calls);
+            }
+
+            if (!(choices[0] is Dictionary<string, object> first) ||
+                !first.TryGetValue("message", out var msgObj) ||
+                !(msgObj is Dictionary<string, object> msg))
+            {
+                return (string.Empty, calls);
+            }
+
+            var content = msg.TryGetValue("content", out var contentObj) ? ExtractChatMessageContent(contentObj) : string.Empty;
+
+            if (msg.TryGetValue("tool_calls", out var tcObj) && tcObj is List<object> tcList)
+            {
+                var idx = 0;
+                foreach (var entry in tcList)
+                {
+                    idx++;
+                    if (!(entry is Dictionary<string, object> d)) continue;
+                    var callId = d.TryGetValue("id", out var idObj) && idObj is string idStr && !string.IsNullOrWhiteSpace(idStr)
+                        ? idStr
+                        : $"call_r{round}_{idx}";
+                    if (d.TryGetValue("function", out var fnObj) && fnObj is Dictionary<string, object> fn)
+                    {
+                        var name = fn.TryGetValue("name", out var nObj) && nObj is string nStr ? nStr.Trim() : string.Empty;
+                        var args = fn.TryGetValue("arguments", out var aObj) ? ExtractArgumentsJson(aObj) : "{}";
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            calls.Add(new LlmToolCallRequest { CallId = callId, Name = name, ArgumentsJson = args });
+                        }
+                    }
+                }
+            }
+
+            return (content, calls);
+        }
+
+        internal static (string Content, List<LlmToolCallRequest> ToolCalls) ExtractResponsesAssistantTurn(string json, int round = 0)
+        {
+            var calls = new List<LlmToolCallRequest>();
+            var root = LlmCurator.MiniJson.Parse(json) as Dictionary<string, object>;
+            if (root == null) return (string.Empty, calls);
+
+            var content = ExtractResponsesContentFromRoot(root);
+            if (root.TryGetValue("output", out var outObj) && outObj is List<object> outputList)
+            {
+                var idx = 0;
+                foreach (var itemObj in outputList)
+                {
+                    if (!(itemObj is Dictionary<string, object> item)) continue;
+                    var itemType = item.TryGetValue("type", out var tObj) && tObj is string tStr ? tStr : string.Empty;
+                    if (!string.Equals(itemType, "function_call", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    idx++;
+                    var callId = item.TryGetValue("call_id", out var cidObj) && cidObj is string cidStr && !string.IsNullOrWhiteSpace(cidStr)
+                        ? cidStr
+                        : (item.TryGetValue("id", out var idObj) && idObj is string idStr && !string.IsNullOrWhiteSpace(idStr) ? idStr : $"call_r{round}_{idx}");
+                    var name = item.TryGetValue("name", out var nObj) && nObj is string nStr ? nStr.Trim() : string.Empty;
+                    var args = item.TryGetValue("arguments", out var aObj) ? ExtractArgumentsJson(aObj) : "{}";
+                    if (!string.IsNullOrEmpty(name))
+                    {
+                        calls.Add(new LlmToolCallRequest { CallId = callId, Name = name, ArgumentsJson = args });
+                    }
+                }
+            }
+
+            return (content, calls);
         }
 
         public static async Task<List<float[]>> EmbedBatchAsync(
@@ -402,15 +992,25 @@ namespace Emby.DailyPicks.Services
             CancellationToken timeoutCt,
             CancellationToken callerCt)
         {
-            var body = "{"
-                + $"\"model\":{LlmCurator.JsonString(model)},"
-                + "\"temperature\":0.65,"
-                + "\"messages\":["
-                + $"{{\"role\":\"system\",\"content\":{LlmCurator.JsonString(systemPrompt)}}},"
-                + $"{{\"role\":\"user\",\"content\":{LlmCurator.JsonString(userPrompt)}}}"
-                + "]}";
+            string BuildBody(bool withTemp)
+            {
+                var tempPart = withTemp ? "\"temperature\":0.65," : string.Empty;
+                return "{"
+                    + $"\"model\":{LlmCurator.JsonString(model)},"
+                    + tempPart
+                    + "\"messages\":["
+                    + $"{{\"role\":\"system\",\"content\":{LlmCurator.JsonString(systemPrompt)}}},"
+                    + $"{{\"role\":\"user\",\"content\":{LlmCurator.JsonString(userPrompt)}}}"
+                    + "]}";
+            }
 
-            var (ok, statusCode, text) = await SendJsonPostAsync(url, apiKey, body, timeoutCt, callerCt).ConfigureAwait(false);
+            var includeTemp = SupportsCustomTemperature(model);
+            var (ok, statusCode, text) = await SendJsonPostAsync(url, apiKey, BuildBody(includeTemp), timeoutCt, callerCt).ConfigureAwait(false);
+            if (!ok && includeTemp && IsTemperatureRejectedError(statusCode, text))
+            {
+                (ok, statusCode, text) = await SendJsonPostAsync(url, apiKey, BuildBody(false), timeoutCt, callerCt).ConfigureAwait(false);
+            }
+
             if (!ok)
             {
                 return new LlmCallResult { Success = false, StatusCode = statusCode, EndpointUsed = SanitizeUrl(url), Error = $"HTTP {statusCode}: {TrimErr(text)}" };
@@ -528,10 +1128,9 @@ namespace Emby.DailyPicks.Services
                 if (choices[0] is Dictionary<string, object> first &&
                     first.TryGetValue("message", out var msgObj) &&
                     msgObj is Dictionary<string, object> msg &&
-                    msg.TryGetValue("content", out var contentObj) &&
-                    contentObj is string s)
+                    msg.TryGetValue("content", out var contentObj))
                 {
-                    return s;
+                    return ExtractChatMessageContent(contentObj);
                 }
             }
 
@@ -541,8 +1140,11 @@ namespace Emby.DailyPicks.Services
         internal static string ExtractResponsesContent(string json)
         {
             var root = LlmCurator.MiniJson.Parse(json) as Dictionary<string, object>;
-            if (root == null) return string.Empty;
+            return root == null ? string.Empty : ExtractResponsesContentFromRoot(root);
+        }
 
+        private static string ExtractResponsesContentFromRoot(Dictionary<string, object> root)
+        {
             if (root.TryGetValue("output_text", out var topObj) && topObj is string top && !string.IsNullOrWhiteSpace(top))
             {
                 return top;
@@ -554,12 +1156,27 @@ namespace Emby.DailyPicks.Services
                 foreach (var itemObj in outputList)
                 {
                     if (!(itemObj is Dictionary<string, object> item)) continue;
+                    // Strictly skip reasoning / refusal / function_call items; only read assistant message text
+                    var itemType = item.TryGetValue("type", out var tObj) && tObj is string tStr ? tStr : string.Empty;
+                    if (!string.IsNullOrEmpty(itemType) && !string.Equals(itemType, "message", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
                     if (item.TryGetValue("content", out var contentObj) && contentObj is List<object> parts)
                     {
                         foreach (var partObj in parts)
                         {
-                            if (partObj is Dictionary<string, object> part &&
-                                part.TryGetValue("text", out var txtObj) &&
+                            if (!(partObj is Dictionary<string, object> part)) continue;
+                            var partType = part.TryGetValue("type", out var ptObj) && ptObj is string ptStr ? ptStr : string.Empty;
+                            if (!string.IsNullOrEmpty(partType) &&
+                                !string.Equals(partType, "output_text", StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(partType, "text", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            if (part.TryGetValue("text", out var txtObj) &&
                                 txtObj is string txt &&
                                 !string.IsNullOrEmpty(txt))
                             {

@@ -116,6 +116,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (!cfg.Llm.ApiStyle) cfg.Llm.ApiStyle = 'auto';
             if (!cfg.Llm.TimeoutSeconds) cfg.Llm.TimeoutSeconds = 90;
             if (!cfg.Llm.RecallMultiplier) cfg.Llm.RecallMultiplier = 3;
+            if (cfg.Llm.EnableTools == null) cfg.Llm.EnableTools = true;
             if (cfg.Llm.EnableEmbeddings == null) cfg.Llm.EnableEmbeddings = false;
             if (!cfg.Llm.EmbeddingModel) cfg.Llm.EmbeddingModel = '';
 
@@ -244,6 +245,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             ensureDefaults(currentConfig);
             var llm = currentConfig.Llm;
             view.querySelector('#llmEnabled').checked = !!llm.Enabled;
+            view.querySelector('#llmEnableTools').checked = llm.EnableTools !== false;
             view.querySelector('#llmEnableEmbeddings').checked = !!llm.EnableEmbeddings;
             view.querySelector('#llmBaseUrl').value = llm.ApiBaseUrl || '';
             view.querySelector('#llmApiKey').value = llm.ApiKey || '';
@@ -270,6 +272,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         function readLlmSettingsFromDom() {
             return Object.assign({}, currentConfig.Llm || {}, {
                 Enabled: !!view.querySelector('#llmEnabled').checked,
+                EnableTools: !!view.querySelector('#llmEnableTools').checked,
                 EnableEmbeddings: !!view.querySelector('#llmEnableEmbeddings').checked,
                 ApiBaseUrl: (view.querySelector('#llmBaseUrl').value || '').trim(),
                 ApiKey: (view.querySelector('#llmApiKey').value || '').trim(),

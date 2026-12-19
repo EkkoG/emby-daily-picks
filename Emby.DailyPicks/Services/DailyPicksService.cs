@@ -793,15 +793,67 @@ namespace Emby.DailyPicks.Services
                     var recentFinished = rule.EnableRichDimensions
                         ? ExtractRecentFinished(rule, profileContext, interactions, nowUtc)
                         : null;
-                    var userPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext);
-                    var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, userPrompt, cancellationToken)
-                        .ConfigureAwait(false);
+                    var fallbackUserPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext, compactForTools: false);
+
+                    LlmLibraryToolSession toolSession = null;
+                    LlmCallResult llmResp;
+                    if (llmSettings.EnableTools)
+                    {
+                        var toolUserPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext, compactForTools: true);
+                        var scopedUsers = ResolveRuleScopedUserIds(rule);
+                        toolSession = new LlmLibraryToolSession(
+                            selection.EligiblePool,
+                            selection.Selected,
+                            profileContext,
+                            interactions,
+                            scopedUsers,
+                            prevHistory,
+                            todayLocal,
+                            nowUtc,
+                            sharedCorpus: sharedCorpus,
+                            itemEmbeddings: externalContext?.ItemEmbeddings,
+                            discoveryBoostTag: externalContext?.DiscoveryBoostTag);
+                        llmResp = await LlmClient.CompleteWithToolsAsync(
+                            llmSettings,
+                            LlmCurator.SystemPromptWithTools,
+                            toolUserPrompt,
+                            toolSession.GetToolDefinitions(),
+                            toolSession.Execute,
+                            cancellationToken,
+                            fallbackSystemPrompt: LlmCurator.SystemPrompt,
+                            fallbackUserPrompt: fallbackUserPrompt).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, fallbackUserPrompt, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
 
                     if (llmResp.Success)
                     {
-                        var curated = LlmCurator.ParseAndValidate(llmResp.Content, rule, selection.Selected, targetCount);
+                        var discoveredExtra = (toolSession != null && llmResp.UsedTools)
+                            ? toolSession.GetDiscoveredCandidates()
+                            : null;
+                        var curated = LlmCurator.ParseAndValidate(
+                            llmResp.Content,
+                            rule,
+                            selection.Selected,
+                            targetCount,
+                            extraEligibleCandidates: discoveredExtra);
                         if (curated != null && curated.Selected.Count > 0)
                         {
+                            if (toolSession != null && llmResp.UsedTools)
+                            {
+                                var usage = toolSession.GetUsageSnapshot();
+                                var parts = usage.Where(kv => kv.Value > 0).Select(kv => $"{kv.Key}={kv.Value}");
+                                _logger.Info(
+                                    "DailyPicks [{0}]: AI 库内工具深查完成（{1} 轮，{2}，额外检索到 {3} 部库内遗珠）",
+                                    rule.Name,
+                                    llmResp.ToolRounds,
+                                    string.Join(", ", parts),
+                                    toolSession.DiscoveredCount);
+                            }
+
                             finalSelected = curated.Selected;
                             usedLlm = true;
                             theme = curated.Theme;
@@ -1948,6 +2000,16 @@ namespace Emby.DailyPicks.Services
 
             var dictLock = new object();
             var consecutiveHardLlmErrors = 0;
+            // Pre-resolve BaseItem once per candidate so per-user Emby visibility checks (IsVisible) run in O(1) memory with zero extra DB queries
+            var baseItemById = new Dictionary<long, BaseItem>(candidates.Count);
+            foreach (var c in candidates)
+            {
+                if (c != null && c.InternalId > 0 && !baseItemById.ContainsKey(c.InternalId))
+                {
+                    baseItemById[c.InternalId] = _libraryManager.GetItemById(c.InternalId);
+                }
+            }
+
             using (var sem = new SemaphoreSlim(useUserLlm ? 3 : 6))
             {
                 var tasks = new List<Task>(activeUsers.Count);
@@ -1980,18 +2042,32 @@ namespace Emby.DailyPicks.Services
                                 return;
                             }
 
+                            var targetUser = ResolveUser(capturedUid);
+                            if (targetUser == null)
+                            {
+                                return;
+                            }
+
+                            var visibleCandidates = candidates
+                                .Where(c => c != null && baseItemById.TryGetValue(c.InternalId, out var bi) && bi != null && bi.IsVisible(targetUser))
+                                .ToList();
+                            if (visibleCandidates.Count == 0)
+                            {
+                                return;
+                            }
+
                             var playedSet = playedByUser.TryGetValue(capturedUid, out var ps) ? ps : null;
                             var nostalgiaSet = nostalgiaByUser.TryGetValue(capturedUid, out var ns) ? ns : null;
                             var upgradeSet = upgradeRewatchByUser.TryGetValue(capturedUid, out var us) ? us : null;
                             var userCatchups = (seriesCatchupByUser != null && seriesCatchupByUser.TryGetValue(capturedUid, out var cu)) ? cu : null;
 
                             var basePool = (playedSet != null && playedSet.Count > 0)
-                                ? candidates.Where(c =>
+                                ? visibleCandidates.Where(c =>
                                     !playedSet.Contains(c.InternalId)
                                     || (nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId))
                                     || (upgradeSet != null && upgradeSet.Contains(c.InternalId))).ToList()
-                                : candidates;
-                            var sourcePool = basePool.Count >= Math.Min(targetCount, 10) ? basePool : candidates;
+                                : visibleCandidates;
+                            var sourcePool = basePool.Count >= Math.Min(targetCount, 10) ? basePool : visibleCandidates;
 
                             var userPool = sourcePool.Select(c =>
                             {
@@ -2021,6 +2097,7 @@ namespace Emby.DailyPicks.Services
                                 {
                                     LastDate = prevSlate.LastDate ?? string.Empty,
                                     ConfigFingerprint = prevSlate.ConfigFingerprint ?? string.Empty,
+                                    LastTheme = prevSlate.Theme ?? string.Empty,
                                     TodayItemIds = prevSlate.ItemIds ?? new List<long>(),
                                     RecentKeys = prevSlate.RecentKeys ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
                                 }
@@ -2045,7 +2122,7 @@ namespace Emby.DailyPicks.Services
                             var llmAttemptedDate = string.Empty;
                             var userTheme = string.Empty;
 
-                            if (useUserLlm && finalItems.Count > 0 && Volatile.Read(ref consecutiveHardLlmErrors) < 2)
+                            if (useUserLlm && sel.Rotated && finalItems.Count > 0 && Volatile.Read(ref consecutiveHardLlmErrors) < 2)
                             {
                                 llmAttemptedDate = todayStr;
                                 try
@@ -2054,23 +2131,76 @@ namespace Emby.DailyPicks.Services
                                     var userRecent = rule.EnableRichDimensions
                                         ? ExtractRecentFinished(capturedUid, profileContext, interactions, nowUtc)
                                         : null;
-                                    var prompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext);
-                                    var llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, prompt, cancellationToken)
-                                        .ConfigureAwait(false);
+                                    var fallbackPrompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext, compactForTools: false);
+
+                                    LlmLibraryToolSession userToolSession = null;
+                                    LlmCallResult llmResp;
+                                    if (llmSettings.EnableTools)
+                                    {
+                                        var toolPrompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext, compactForTools: true);
+                                        userToolSession = new LlmLibraryToolSession(
+                                            sel.EligiblePool,
+                                            finalItems,
+                                            profileContext,
+                                            interactions,
+                                            new[] { capturedUid },
+                                            prevHist,
+                                            todayLocal,
+                                            nowUtc,
+                                            sharedCorpus: sharedCorpus,
+                                            itemEmbeddings: externalContext?.ItemEmbeddings,
+                                            discoveryBoostTag: externalContext?.DiscoveryBoostTag);
+                                        llmResp = await LlmClient.CompleteWithToolsAsync(
+                                            llmSettings,
+                                            LlmCurator.SystemPromptWithTools,
+                                            toolPrompt,
+                                            userToolSession.GetToolDefinitions(),
+                                            userToolSession.Execute,
+                                            cancellationToken,
+                                            fallbackSystemPrompt: LlmCurator.SystemPrompt,
+                                            fallbackUserPrompt: fallbackPrompt).ConfigureAwait(false);
+                                    }
+                                    else
+                                    {
+                                        llmResp = await LlmClient.CompleteAsync(llmSettings, LlmCurator.SystemPrompt, fallbackPrompt, cancellationToken)
+                                            .ConfigureAwait(false);
+                                    }
+
                                     if (llmResp.Success)
                                     {
                                         Interlocked.Exchange(ref consecutiveHardLlmErrors, 0);
-                                        var curated = LlmCurator.ParseAndValidate(llmResp.Content, rule, finalItems, targetCount);
+                                        var discoveredExtra = (userToolSession != null && llmResp.UsedTools)
+                                            ? userToolSession.GetDiscoveredCandidates()
+                                            : null;
+                                        var curated = LlmCurator.ParseAndValidate(
+                                            llmResp.Content,
+                                            rule,
+                                            finalItems,
+                                            targetCount,
+                                            extraEligibleCandidates: discoveredExtra);
                                         if (curated != null && curated.Selected.Count > 0)
                                         {
+                                            if (userToolSession != null && llmResp.UsedTools)
+                                            {
+                                                var usage = userToolSession.GetUsageSnapshot();
+                                                var parts = usage.Where(kv => kv.Value > 0).Select(kv => $"{kv.Key}={kv.Value}");
+                                                _logger.Info(
+                                                    "DailyPicks [{0}] user {1}: AI 库内工具深查完成（{2} 轮，{3}，额外检索到 {4} 部遗珠）",
+                                                    rule.Name,
+                                                    capturedUid,
+                                                    llmResp.ToolRounds,
+                                                    string.Join(", ", parts),
+                                                    userToolSession.DiscoveredCount);
+                                            }
+
                                             finalItems = curated.Selected;
                                             usedLlm = true;
                                             userTheme = curated.Theme ?? string.Empty;
                                         }
                                     }
-                                    else if (!string.IsNullOrEmpty(llmResp.Error) &&
-                                             (llmResp.Error.Contains("401") || llmResp.Error.Contains("403") ||
-                                              llmResp.Error.Contains("连接失败") || llmResp.Error.Contains("超时")))
+                                    else if (llmResp.StatusCode == 401 || llmResp.StatusCode == 403 ||
+                                             (!string.IsNullOrEmpty(llmResp.Error) &&
+                                              (llmResp.Error.Contains("连接失败") || llmResp.Error.Contains("超时"))))
                                     {
                                         Interlocked.Increment(ref consecutiveHardLlmErrors);
                                     }
@@ -2505,6 +2635,40 @@ namespace Emby.DailyPicks.Services
             {
                 return null;
             }
+        }
+
+        internal static IReadOnlyCollection<string> ResolveRuleScopedUserIds(PickRule rule)
+        {
+            if (rule == null) return null;
+
+            // Mirror SmartRecommender / ExtractTasteSeeds precedence:
+            // Couple Mode (>= 2 valid users) uses ONLY CoupleUserIds (ignoring stale ProfileUserId);
+            // otherwise use ProfileUserId if configured; otherwise collective/server-wide (null).
+            if (!string.IsNullOrWhiteSpace(rule.CoupleUserIds))
+            {
+                var couple = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var u in SelectionEngine.ParseCsvSet(rule.CoupleUserIds))
+                {
+                    var norm = NormalizeUserId(u);
+                    if (!string.IsNullOrEmpty(norm)) couple.Add(norm);
+                }
+
+                if (couple.Count >= 2)
+                {
+                    return couple;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(rule.ProfileUserId))
+            {
+                var normProfile = NormalizeUserId(rule.ProfileUserId);
+                if (!string.IsNullOrEmpty(normProfile))
+                {
+                    return new[] { normProfile };
+                }
+            }
+
+            return null;
         }
 
         private User ResolveFirstAdminUser()

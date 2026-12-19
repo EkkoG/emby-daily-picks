@@ -99,6 +99,11 @@ namespace Emby.DailyPicks.Configuration
         public int RecallMultiplier { get; set; } = 3;
 
         /// <summary>
+        /// Allow LLM to invoke read-only in-memory Emby library tools during curation (search_library, get_item_detail, get_user_watch_history, get_recent_recommendations).
+        /// </summary>
+        public bool EnableTools { get; set; } = true;
+
+        /// <summary>
         /// Enable incremental /v1/embeddings semantic vectors for plot/vibe similarity and full-library CuratorPrompt recall.
         /// </summary>
         public bool EnableEmbeddings { get; set; } = false;

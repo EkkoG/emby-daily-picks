@@ -219,6 +219,7 @@ namespace Emby.DailyPicks.Engine
     public class SelectionResult
     {
         public List<CandidateItem> Selected { get; set; } = new List<CandidateItem>();
+        public List<CandidateItem> EligiblePool { get; set; } = new List<CandidateItem>();
         public RuleHistory UpdatedHistory { get; set; } = new RuleHistory();
         public bool Rotated { get; set; }
         public int EligiblePoolCount { get; set; }
@@ -594,9 +595,15 @@ namespace Emby.DailyPicks.Engine
                 UserPicks = history.UserPicks,
             };
 
+            var toolBasePool = freshPool.Count >= Math.Min(targetCount, 10) ? freshPool : eligible;
+            var toolEligiblePool = (couplePlayedIds != null && couplePlayedIds.Count > 0)
+                ? toolBasePool.Where(c => !couplePlayedIds.Contains(c.InternalId)).ToList()
+                : toolBasePool;
+
             return new SelectionResult
             {
                 Selected = picked,
+                EligiblePool = toolEligiblePool,
                 UpdatedHistory = updated,
                 Rotated = true,
                 EligiblePoolCount = eligible.Count,
