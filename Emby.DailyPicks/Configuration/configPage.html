@@ -58,8 +58,8 @@
         <div class="content-primary dp-wrap">
             <div class="dp-top">
                 <div>
-                    <h2>Daily Picks 每日精选</h2>
-                    <div class="dp-muted">按规则每日自动轮换 Emby 合集、播放列表或千人千面推荐，计划任务默认每天 04:00 运行。</div>
+                    <h2>每日精选</h2>
+                    <div class="dp-muted">每天 04:00 自动刷新。开启「为你推荐」后，同一条规则刷新时会同时更新公共合集（全员共享）与各成员首页的「为你推荐」（每人独立并自动排已看）。</div>
                 </div>
             </div>
 
@@ -111,18 +111,18 @@
                         <button type="button" class="dp-preset-btn" data-preset="series">每日剧集精选 (20项)</button>
                     </div>
 
-                    <!-- 基础设置 -->
+                    <!-- 1. 共同基础设置 -->
                     <div class="dp-card">
-                        <div class="dp-card-title">基础设置</div>
+                        <div class="dp-card-title">基础设置（公共合集与「为你推荐」共用）</div>
                         <div class="dp-grid">
                             <div class="inputContainer">
-                                <input is="emby-input" id="fName" type="text" label="规则 / 目标合集名称" required="required" />
+                                <input is="emby-input" id="fName" type="text" label="规则 / 公共合集名称" required="required" />
                             </div>
                             <div class="selectContainer">
-                                <select is="emby-select" id="fOutputType" label="输出方式">
-                                    <option value="BoxSet">Emby 合集 (BoxSet，全员可见)</option>
-                                    <option value="Playlist">Emby 播放列表 (Playlist)</option>
-                                    <option value="VirtualOnly">仅千人千面接口 (VirtualOnly，供 vlib 调用)</option>
+                                <select is="emby-select" id="fOutputType" label="展示形式">
+                                    <option value="BoxSet">公共合集（全员共享同一份，可同时开启首页「为你推荐」）</option>
+                                    <option value="Playlist">个人播放列表（仅写入指定用户播放列表）</option>
+                                    <option value="VirtualOnly">仅首页「为你推荐」（不创建公共合集）</option>
                                 </select>
                             </div>
                             <div class="selectContainer" id="fPlaylistUserWrap" style="display:none;">
@@ -141,7 +141,7 @@
                                 <input is="emby-input" id="fMovieRatio" type="number" min="0" max="100" label="影剧混合时电影占比 %（50=各半，0=自然比例）" />
                             </div>
                             <div class="inputContainer">
-                                <input is="emby-input" id="fCount" type="number" min="1" max="500" label="每批数量（1~500）" />
+                                <input is="emby-input" id="fCount" type="number" min="1" max="500" label="每次推荐数量（1~500）" />
                             </div>
                             <div class="inputContainer">
                                 <input is="emby-input" id="fCooldownDays" type="number" min="0" max="365" label="防重冷却天数（0=不限）" />
@@ -164,48 +164,77 @@
                         </div>
                     </div>
 
-                    <!-- AI 与千人千面 -->
+                    <!-- 2. 首页「为你推荐」（个人专属） -->
                     <div class="dp-card">
-                        <div class="dp-card-title">AI 选片与千人千面</div>
+                        <div class="dp-card-title">首页「为你推荐」（每人独立一份）</div>
+                        <div class="dp-muted" style="margin-bottom:10px;">每个登录账号按自己的观看记录独立生成，自动排除本人已看过的内容（仅开启红心重温时例外）。在规则列表点「换一批」时会与公共合集同步刷新。</div>
                         <div class="dp-check-list">
                             <div>
                                 <label class="checkboxContainer" style="margin:0;">
-                                    <input is="emby-checkbox" type="checkbox" id="fUseLlm" />
-                                    <span>启用 AI 精排与每日导语</span>
-                                </label>
-                                <div id="fLlmGlobalWarn" class="dp-warn-inline" style="display:none;">当前未开启全局 AI，请先到「AI 设置」标签页填写并启用。</div>
-                                <div id="fLlmSubOptions" class="dp-subbox" style="display:none;">
-                                    <div id="fWriteOverviewWrap" style="margin-bottom:10px;">
-                                        <label class="checkboxContainer" style="margin:0;">
-                                            <input is="emby-checkbox" type="checkbox" id="fWriteOverview" />
-                                            <span>将今日主题和导语写入 Emby 合集简介</span>
-                                        </label>
-                                    </div>
-                                    <div class="inputContainer" style="margin-bottom:0;">
-                                        <input is="emby-input" id="fCuratorPrompt" type="text" label="给 AI 的选片要求（可选）" placeholder="如：偏成人向高口碑电影与剧集，喜欢反转悬疑、科幻与黑色幽默，避开少儿动画" />
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div>
-                                <label class="checkboxContainer" style="margin:0;">
                                     <input is="emby-checkbox" type="checkbox" id="fEnablePerUser" />
-                                    <span>生成千人千面个人推荐（供 emby-virtual-lib 首页「为你推荐」拉取）</span>
+                                    <span>开启首页「为你推荐」（为每位活跃成员生成专属推荐）</span>
                                 </label>
-                                <div id="fVirtualOnlyHint" class="dp-hint" style="display:none;">VirtualOnly 模式会自动开启千人千面推荐。</div>
+                                <div id="fVirtualOnlyHint" class="dp-hint" style="display:none;">当前展示形式为「仅首页为你推荐」，已自动开启此项。</div>
                                 <div id="fPerUserSubOptions" class="dp-subbox" style="display:none;">
                                     <label class="checkboxContainer" style="margin:0;">
                                         <input is="emby-checkbox" type="checkbox" id="fEnablePerUserLlm" />
-                                        <span>千人千面也用 AI 精排（并发 3 路，需开启上方 AI 开关）</span>
+                                        <span>「为你推荐」也使用 AI 精选（每位成员独立排片，需同时开启下方 AI 开关）</span>
                                     </label>
                                 </div>
                             </div>
                         </div>
                     </div>
 
-                    <!-- 折叠：筛选条件 -->
+                    <!-- 3. 公共合集专属设置（仅影响合集/播放列表，不影响「为你推荐」） -->
+                    <div class="dp-card" id="fSharedScopeCard">
+                        <div class="dp-card-title">公共合集专属设置（不影响首页「为你推荐」）</div>
+                        <div class="dp-muted" style="margin-bottom:10px;">Emby 原生合集全服只有一份、所有人看到相同内容，因此默认不按单人过滤已看；以下选项仅作用于此公共合集。</div>
+                        <div class="dp-grid">
+                            <div class="selectContainer">
+                                <select is="emby-select" id="fExcludePlayedUser" label="公共合集跳过指定用户已看">
+                                    <option value="">不按单人过滤（全员共享，默认）</option>
+                                </select>
+                            </div>
+                            <div class="selectContainer" id="fProfileUserWrap">
+                                <select is="emby-select" id="fProfileUser" label="公共合集参考谁的口味">
+                                    <option value="">全站所有用户（默认）</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div id="fCoupleSectionWrap" style="margin-top:10px;">
+                            <div style="margin-bottom:6px; font-weight:500; font-size:0.9em;">一起看模式（勾选 2 位及以上用户，公共合集只推大家都没看过且都可能喜欢的片）</div>
+                            <div id="fCoupleUsersBox" class="dp-libs"></div>
+                        </div>
+                    </div>
+
+                    <!-- 4. AI 选片与导语 -->
+                    <div class="dp-card">
+                        <div class="dp-card-title">AI 精选与每日导语</div>
+                        <div class="dp-check-list">
+                            <div>
+                                <label class="checkboxContainer" style="margin:0;">
+                                    <input is="emby-checkbox" type="checkbox" id="fUseLlm" />
+                                    <span>启用 AI 精选（公共合集与「为你推荐」共用下方选片要求）</span>
+                                </label>
+                                <div id="fLlmGlobalWarn" class="dp-warn-inline" style="display:none;">当前未开启全局 AI，请先到「AI 设置」标签页填写并启用。</div>
+                                <div id="fLlmSubOptions" class="dp-subbox" style="display:none;">
+                                    <div id="fWriteOverviewWrap" style="margin-bottom:10px;">
+                                        <label class="checkboxContainer" style="margin:0;">
+                                            <input is="emby-checkbox" type="checkbox" id="fWriteOverview" />
+                                            <span>将今日主题和导语写入公共合集简介（仅公共合集显示）</span>
+                                        </label>
+                                    </div>
+                                    <div class="inputContainer" style="margin-bottom:0;">
+                                        <input is="emby-input" id="fCuratorPrompt" type="text" label="给 AI 的选片要求（公共合集与「为你推荐」共用，可选）" placeholder="如：偏成人向高口碑电影与剧集，喜欢反转悬疑、科幻与黑色幽默，避开少儿动画" />
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 折叠：共同筛选条件 -->
                     <details id="dpFiltersDetails" class="dp-details">
-                        <summary>筛选条件（年份、流派、标签、已看过滤）</summary>
+                        <summary>共同筛选条件（年份、流派、标签，公共合集与「为你推荐」共用）</summary>
                         <div class="dp-details-body">
                             <div class="dp-grid" style="margin-top:10px;">
                                 <div class="inputContainer">
@@ -216,11 +245,6 @@
                                 </div>
                                 <div class="inputContainer">
                                     <input is="emby-input" id="fMaxPerLead" type="number" min="0" max="50" label="同主演/导演上限（0=不限）" />
-                                </div>
-                                <div class="selectContainer">
-                                    <select is="emby-select" id="fExcludePlayedUser" label="跳过指定用户已看">
-                                        <option value="">不按观看状态过滤（多用户共享）</option>
-                                    </select>
                                 </div>
                                 <div class="inputContainer">
                                     <input is="emby-input" id="fIncludeGenres" type="text" label="仅包含流派（逗号分隔）" />
@@ -241,17 +265,17 @@
                         </div>
                     </details>
 
-                    <!-- 折叠：高级设置 -->
+                    <!-- 折叠：推荐策略细节 -->
                     <details id="dpAdvancedDetails" class="dp-details">
-                        <summary>高级设置（推荐方式、一起看模式、分散度、片库类型）</summary>
+                        <summary>推荐策略细节（排序方式、红心重温、分散度、片库类型）</summary>
                         <div class="dp-details-body">
                             <div class="dp-grid" style="margin-top:10px;">
                                 <div class="selectContainer">
-                                    <select is="emby-select" id="fSelectionMode" label="推荐方式">
-                                        <option value="SmartTaste">智能推荐（默认）</option>
-                                        <option value="Balanced">均衡随机（Balanced）</option>
-                                        <option value="TopRated">高分优先（TopRated）</option>
-                                        <option value="Random">纯随机（Random）</option>
+                                    <select is="emby-select" id="fSelectionMode" label="公共合集排序方式（「为你推荐」固定使用智能口味匹配）">
+                                        <option value="SmartTaste">智能口味匹配（默认）</option>
+                                        <option value="Balanced">均衡随机</option>
+                                        <option value="TopRated">高分优先</option>
+                                        <option value="Random">纯随机</option>
                                     </select>
                                 </div>
                                 <div class="selectContainer">
@@ -268,21 +292,12 @@
 
                             <div id="fSmartOptionsBox" class="dp-subbox">
                                 <div class="dp-grid">
-                                    <div class="selectContainer">
-                                        <select is="emby-select" id="fProfileUser" label="参考谁的观看记录">
-                                            <option value="">全站所有用户（默认）</option>
-                                        </select>
-                                    </div>
                                     <div class="inputContainer">
                                         <input is="emby-input" id="fDiversity" type="number" step="0.05" min="0" max="0.8" label="题材分散度（0~0.8，越大越不撞题材，默认 0.35）" />
                                     </div>
                                     <div class="inputContainer">
                                         <input is="emby-input" id="fExplorePct" type="number" min="0" max="60" label="冷门发现占比 %（0~60，默认 25）" />
                                     </div>
-                                </div>
-                                <div style="margin-top:10px;">
-                                    <div style="margin-bottom:6px; font-weight:500; font-size:0.9em;">一起看模式（勾选 2 位及以上用户开启，只推大家都没看过且可能都喜欢的片）</div>
-                                    <div id="fCoupleUsersBox" class="dp-libs"></div>
                                 </div>
                             </div>
 
@@ -293,7 +308,7 @@
                                 </label>
                                 <label class="checkboxContainer" style="margin:0;">
                                     <input is="emby-checkbox" type="checkbox" id="fAllowRewatch" />
-                                    <span>允许 1~2 个重温名额（超过 1 年未看的红心片或 4K 洗版）</span>
+                                    <span>允许红心老片重温（超过 180 天未看的红心收藏片或 4K 洗版，公共合集与「为你推荐」共用）</span>
                                 </label>
                                 <label class="checkboxContainer" style="margin:0;">
                                     <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />

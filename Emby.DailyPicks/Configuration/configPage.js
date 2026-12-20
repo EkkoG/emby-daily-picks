@@ -220,7 +220,10 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
             view.querySelector('#fPlaylistUserWrap').style.display = outType === 'Playlist' ? '' : 'none';
             view.querySelector('#fMovieRatioWrap').style.display = mediaType === 'Both' ? '' : 'none';
-            view.querySelector('#fSmartOptionsBox').style.display = mode === 'SmartTaste' ? 'block' : 'none';
+            view.querySelector('#fSharedScopeCard').style.display = isVirtualOnly ? 'none' : 'block';
+            var smartOn = mode === 'SmartTaste';
+            view.querySelector('#fProfileUserWrap').style.display = smartOn ? '' : 'none';
+            view.querySelector('#fCoupleSectionWrap').style.display = smartOn ? 'block' : 'none';
 
             // LLM sub-options & global LLM warning
             view.querySelector('#fLlmSubOptions').style.display = useLlm ? 'block' : 'none';
@@ -239,6 +242,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             }
             var perUserOn = isVirtualOnly || !!perUserCb.checked;
             view.querySelector('#fPerUserSubOptions').style.display = perUserOn ? 'block' : 'none';
+            view.querySelector('#fSmartOptionsBox').style.display = (smartOn || perUserOn) ? 'block' : 'none';
         }
 
         function renderGlobalSettings() {
@@ -404,23 +408,26 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     ? libIds.map(function (id) { return libMap[id] || ('#' + id); }).join(', ')
                     : '全部媒体库';
                 var mediaLabel = r.MediaTypes === 'Series' ? '剧集' : (r.MediaTypes === 'Both' ? '影剧混合' : '电影');
-                var outLabel = r.OutputType === 'Playlist' ? '播放列表' : (r.OutputType === 'VirtualOnly' ? '千人千面接口' : '合集');
-                var idTag = (st && st.LastTargetId)
-                    ? (' #' + st.LastTargetId)
-                    : (r.OutputType === 'VirtualOnly' ? (' #' + r.Id) : '');
+                var outLabel = r.OutputType === 'Playlist' ? '个人播放列表' : (r.OutputType === 'VirtualOnly' ? '仅首页为你推荐' : '公共合集');
+                var perUserEnabled = r.OutputType === 'VirtualOnly' || !!r.EnablePerUserPicks;
                 var perUserNum = st ? (Number(st.PerUserCount) || 0) : 0;
-                var perUserBadge = perUserNum > 0
-                    ? ('<span class="dp-badge">千人千面 ' + escapeHtml(perUserNum) + '人</span>')
+                var perUserBadge = perUserEnabled
+                    ? ('<span class="dp-badge">为你推荐' + (perUserNum > 0 ? (' · ' + escapeHtml(perUserNum) + '人独立') : ' · 已开启') + '</span>')
+                    : '';
+                var syncHint = (r.OutputType !== 'VirtualOnly' && perUserEnabled)
+                    ? ' ｜ 点“换一批”同步更新公共合集与所有人的「为你推荐」'
                     : '';
                 var lastInfo = st && st.LastDate
-                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + (Number(st.CurrentCount) || 0) + ' 项 / 冷却 ' + (Number(st.CooldownTrackedCount) || 0) + ' 项）')
-                    : '尚未刷新';
+                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + (Number(st.CurrentCount) || 0) + ' 部 / 冷却 ' + (Number(st.CooldownTrackedCount) || 0) + ' 部）' + syncHint)
+                    : ('尚未刷新' + syncHint);
 
+                var modeMap = { SmartTaste: '智能口味', Balanced: '均衡随机', TopRated: '高分优先', Random: '纯随机' };
+                var archMap = { Cinema: '普通影剧库', Anime: '动漫番剧库', Documentary: '纪录片库', '4KShowcase': '4K试机库', AdultCollector: '个人收藏库' };
                 var details = [];
-                details.push((r.SelectionMode || 'SmartTaste') + (r.UseLlm ? ' + LLM' : ''));
+                details.push((modeMap[r.SelectionMode] || '智能口味') + (r.UseLlm ? ' + AI' : ''));
                 if (Number(r.MinRating) > 0) details.push('评分≥' + r.MinRating);
                 if (r.MediaTypes === 'Both' && Number(r.MovieRatioPercent) > 0) details.push('电影' + r.MovieRatioPercent + '%');
-                if (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') details.push(r.LibraryArchetype);
+                if (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') details.push(archMap[r.LibraryArchetype] || r.LibraryArchetype);
 
                 var themeBlock = (st && st.LastTheme)
                     ? ('<div class="dp-rule-theme">今日主题「' + escapeHtml(st.LastTheme) + '」' +
@@ -433,9 +440,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                         '<div class="dp-rule-title">' +
                             '<span>' + escapeHtml(r.Name) + '</span>' +
                             '<span class="dp-badge ' + (r.Enabled ? '' : 'dp-badge-muted') + '">' + (r.Enabled ? '已启用' : '已停用') + '</span>' +
-                            '<span class="dp-badge dp-badge-blue">' + escapeHtml(outLabel + idTag) + '</span>' +
+                            '<span class="dp-badge dp-badge-blue">' + escapeHtml(outLabel) + '</span>' +
                             perUserBadge +
-                            '<span class="dp-badge dp-badge-muted">' + escapeHtml(mediaLabel + ' · ' + r.Count + '项 · 冷却' + r.CooldownDays + '天') + '</span>' +
+                            '<span class="dp-badge dp-badge-muted">' + escapeHtml(mediaLabel + ' · ' + r.Count + '部 · 冷却' + r.CooldownDays + '天') + '</span>' +
                         '</div>' +
                         '<div class="dp-rule-meta">' +
                             escapeHtml(libNames) + ' ｜ ' + escapeHtml(details.join(' · ')) + '<br/>' + escapeHtml(lastInfo) +
