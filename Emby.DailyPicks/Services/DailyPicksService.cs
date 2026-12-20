@@ -12,6 +12,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Logging;
@@ -117,6 +118,7 @@ namespace Emby.DailyPicks.Services
         private readonly IJsonSerializer _jsonSerializer;
         private readonly ILogger _logger;
         private readonly IActivityManager _activityManager;
+        private readonly IProviderManager _providerManager;
 
         public DailyPicksService(
             ILibraryManager libraryManager,
@@ -126,7 +128,8 @@ namespace Emby.DailyPicks.Services
             IUserDataManager userDataManager,
             IJsonSerializer jsonSerializer,
             ILogManager logManager,
-            IActivityManager activityManager = null)
+            IActivityManager activityManager = null,
+            IProviderManager providerManager = null)
         {
             _libraryManager = libraryManager;
             _collectionManager = collectionManager;
@@ -136,6 +139,7 @@ namespace Emby.DailyPicks.Services
             _jsonSerializer = jsonSerializer;
             _logger = logManager.GetLogger(nameof(DailyPicksService));
             _activityManager = activityManager;
+            _providerManager = providerManager;
         }
 
         internal static string NormalizePlaybackTitle(string title)
@@ -2448,6 +2452,10 @@ namespace Emby.DailyPicks.Services
 
             if (existing == null) existing = FindBoxSetByName(rule.Name);
 
+            var targetOverview = !string.IsNullOrWhiteSpace(overviewText)
+                ? overviewText
+                : (clearStaleOverview ? string.Empty : null);
+
             if (existing == null)
             {
                 if (wantIds.Length == 0) return (string.Empty, 0, 0);
@@ -2460,8 +2468,20 @@ namespace Emby.DailyPicks.Services
                 }).ConfigureAwait(false);
 
                 if (created == null) return (string.Empty, 0, 0);
-                if (!string.IsNullOrWhiteSpace(overviewText)) UpdateBoxSetOverviewSafe(created, overviewText);
+                if (targetOverview != null)
+                {
+                    await UpdateBoxSetOverviewSafeAsync(created.InternalId, targetOverview, forceSaveNfo: true).ConfigureAwait(false);
+                }
                 return (created.InternalId.ToString(CultureInfo.InvariantCulture), wantIds.Length, 0);
+            }
+
+            // Persist the new Overview to both Emby DB and collection.nfo BEFORE mutating collection members.
+            // AddToCollection / RemoveFromCollection trigger Emby 4.8's async BoxSet metadata refresh which
+            // re-reads collection.nfo from disk; writing NFO first prevents yesterday's stale <plot> from
+            // overwriting today's curated theme.
+            if (targetOverview != null)
+            {
+                await UpdateBoxSetOverviewSafeAsync(existing.InternalId, targetOverview, forceSaveNfo: true).ConfigureAwait(false);
             }
 
             var currentChildren = _libraryManager.GetItemList(new InternalItemsQuery
@@ -2484,35 +2504,41 @@ namespace Emby.DailyPicks.Services
 
             if (toRemove.Length > 0)
             {
-                _collectionManager.RemoveFromCollection(existing, toRemove);
+                var freshForRemove = _libraryManager.GetItemById(existing.InternalId) as BoxSet ?? existing;
+                _collectionManager.RemoveFromCollection(freshForRemove, toRemove);
             }
 
-            if (!string.IsNullOrWhiteSpace(overviewText))
+            if (targetOverview != null)
             {
-                UpdateBoxSetOverviewSafe(existing, overviewText);
-            }
-            else if (clearStaleOverview)
-            {
-                UpdateBoxSetOverviewSafe(existing, string.Empty);
+                await UpdateBoxSetOverviewSafeAsync(existing.InternalId, targetOverview, forceSaveNfo: false).ConfigureAwait(false);
             }
 
             return (existing.InternalId.ToString(CultureInfo.InvariantCulture), toAdd.Length, toRemove.Length);
         }
 
-        private void UpdateBoxSetOverviewSafe(BoxSet boxSet, string overviewText)
+        private async Task UpdateBoxSetOverviewSafeAsync(long boxSetId, string overviewText, bool forceSaveNfo)
         {
-            if (boxSet == null || overviewText == null) return;
+            if (boxSetId <= 0 || overviewText == null) return;
             try
             {
-                if (!string.Equals(boxSet.Overview ?? string.Empty, overviewText, StringComparison.Ordinal))
+                var boxSet = _libraryManager.GetItemById(boxSetId) as BoxSet;
+                if (boxSet == null) return;
+
+                var changed = !string.Equals(boxSet.Overview ?? string.Empty, overviewText, StringComparison.Ordinal);
+                if (changed)
                 {
                     boxSet.Overview = overviewText;
                     _libraryManager.UpdateItem(boxSet, boxSet.GetParent(), ItemUpdateType.MetadataEdit);
                 }
+
+                if (_providerManager != null && (changed || forceSaveNfo))
+                {
+                    await _providerManager.SaveMetadata(boxSet, ItemUpdateType.MetadataEdit).ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
-                _logger.Warn("DailyPicks: failed to update BoxSet overview for '{0}': {1}", boxSet.Name, ex.Message);
+                _logger.Warn("DailyPicks: failed to update BoxSet overview (id={0}): {1}", boxSetId, ex.Message);
             }
         }
 

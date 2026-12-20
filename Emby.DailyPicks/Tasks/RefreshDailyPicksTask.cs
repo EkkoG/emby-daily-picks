@@ -6,6 +6,7 @@ using Emby.DailyPicks.Services;
 using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Serialization;
@@ -25,7 +26,8 @@ namespace Emby.DailyPicks.Tasks
             IUserDataManager userDataManager,
             IJsonSerializer jsonSerializer,
             ILogManager logManager,
-            IActivityManager activityManager)
+            IActivityManager activityManager,
+            IProviderManager providerManager)
         {
             _service = new DailyPicksService(
                 libraryManager,
@@ -35,7 +37,8 @@ namespace Emby.DailyPicks.Tasks
                 userDataManager,
                 jsonSerializer,
                 logManager,
-                activityManager);
+                activityManager,
+                providerManager);
         }
 
         public string Name => "Refresh Daily Picks";
@@ -77,7 +80,8 @@ namespace Emby.DailyPicks.Tasks
             IUserDataManager userDataManager,
             IJsonSerializer jsonSerializer,
             ILogManager logManager,
-            IActivityManager activityManager)
+            IActivityManager activityManager,
+            IProviderManager providerManager)
         {
             _service = new DailyPicksService(
                 libraryManager,
@@ -87,7 +91,8 @@ namespace Emby.DailyPicks.Tasks
                 userDataManager,
                 jsonSerializer,
                 logManager,
-                activityManager);
+                activityManager,
+                providerManager);
         }
 
         public string Name => "Force Rotate Daily Picks";

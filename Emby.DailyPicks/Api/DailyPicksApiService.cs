@@ -10,6 +10,7 @@ using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Querying;
@@ -128,7 +129,8 @@ namespace Emby.DailyPicks.Api
             IAuthorizationContext authContext,
             IJsonSerializer jsonSerializer,
             ILogManager logManager,
-            IActivityManager activityManager)
+            IActivityManager activityManager,
+            IProviderManager providerManager)
         {
             _libraryManager = libraryManager;
             _userManager = userManager;
@@ -141,7 +143,8 @@ namespace Emby.DailyPicks.Api
                 userDataManager,
                 jsonSerializer,
                 logManager,
-                activityManager);
+                activityManager,
+                providerManager);
         }
 
         public DailyPicksStatusResponse Get(GetDailyPicksStatusRequest request)
