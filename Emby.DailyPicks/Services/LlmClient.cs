@@ -121,21 +121,7 @@ namespace Emby.DailyPicks.Services
             var apiKey = (settings.ApiKey ?? string.Empty).Trim();
             var timeoutSec = Math.Max(15, Math.Min(180, settings.TimeoutSeconds > 0 ? settings.TimeoutSeconds : 90));
 
-            var path = baseUri.AbsolutePath.TrimEnd('/');
-            var attempts = new List<(string Mode, string Url)>();
-            if (style == "responses" || path.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
-            {
-                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
-            }
-            else if (style == "chat" || path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
-            {
-                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
-            }
-            else
-            {
-                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
-                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
-            }
+            var attempts = BuildEndpointAttempts(baseUri, style);
 
             string lastError = string.Empty;
             var lastStatus = 0;
@@ -214,21 +200,7 @@ namespace Emby.DailyPicks.Services
             var totalBudgetSec = Math.Max(perTurnTimeoutSec + 30, Math.Min(210, perTurnTimeoutSec * 2));
             var boundedMaxRounds = Math.Max(2, Math.Min(6, maxRounds));
 
-            var path = baseUri.AbsolutePath.TrimEnd('/');
-            var attempts = new List<(string Mode, string Url)>();
-            if (style == "responses" || path.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
-            {
-                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
-            }
-            else if (style == "chat" || path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
-            {
-                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
-            }
-            else
-            {
-                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
-                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
-            }
+            var attempts = BuildEndpointAttempts(baseUri, style);
 
             string lastError = string.Empty;
             var lastStatus = 0;
@@ -899,6 +871,28 @@ namespace Emby.DailyPicks.Services
                 // If DNS fails here, let the actual HTTP call fail with normal connectivity error
                 return !blockPrivateAndLoopback;
             }
+        }
+
+        internal static List<(string Mode, string Url)> BuildEndpointAttempts(Uri baseUri, string apiStyle)
+        {
+            var style = (apiStyle ?? "auto").Trim().ToLowerInvariant();
+            var path = baseUri.AbsolutePath.TrimEnd('/');
+            var attempts = new List<(string Mode, string Url)>();
+            if (style == "responses" || path.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
+            {
+                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
+            }
+            else if (style == "chat" || path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            {
+                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
+            }
+            else
+            {
+                attempts.Add(("responses", ResolveEndpointUrl(baseUri, "/responses")));
+                attempts.Add(("chat", ResolveEndpointUrl(baseUri, "/chat/completions")));
+            }
+
+            return attempts;
         }
 
         private static bool ShouldFallbackToAlternateStyle(int statusCode)

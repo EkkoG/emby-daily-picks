@@ -87,7 +87,7 @@ namespace Emby.DailyPicks.Configuration
         public string Model { get; set; } = "gpt-4o-mini";
 
         /// <summary>
-        /// "auto" (auto-detect / fallback between chat/completions and responses), "chat", or "responses".
+        /// "auto" (prefers Responses API, falls back to Chat Completions), "responses", or "chat".
         /// </summary>
         public string ApiStyle { get; set; } = "auto";
 

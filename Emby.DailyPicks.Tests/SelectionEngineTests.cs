@@ -1807,5 +1807,26 @@ namespace Emby.DailyPicks.Tests
                 compactForTools: true);
             Assert.DoesNotContain("这是一段很长的剧情简介", compactPrompt);
         }
+
+        [Fact]
+        public void LlmClient_AutoApiStyle_PrefersResponsesBeforeChatCompletions()
+        {
+            var baseUri = new Uri("http://10.10.0.11:8080");
+
+            var autoAttempts = LlmClient.BuildEndpointAttempts(baseUri, "auto");
+            Assert.Equal(2, autoAttempts.Count);
+            Assert.Equal("responses", autoAttempts[0].Mode);
+            Assert.EndsWith("/v1/responses", autoAttempts[0].Url);
+            Assert.Equal("chat", autoAttempts[1].Mode);
+            Assert.EndsWith("/v1/chat/completions", autoAttempts[1].Url);
+
+            var chatAttempts = LlmClient.BuildEndpointAttempts(baseUri, "chat");
+            Assert.Single(chatAttempts);
+            Assert.Equal("chat", chatAttempts[0].Mode);
+
+            var respAttempts = LlmClient.BuildEndpointAttempts(baseUri, "responses");
+            Assert.Single(respAttempts);
+            Assert.Equal("responses", respAttempts[0].Mode);
+        }
     }
 }
