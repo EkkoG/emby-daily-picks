@@ -74,11 +74,37 @@ namespace Emby.DailyPicks.Services
             "chi", "zho", "cmn", "yue", "zh", "zh-cn", "zh-tw", "zh-hk", "zh-hans", "zh-hant", "chs", "cht",
         };
 
+        private static readonly Regex WsCollapseRe =
+            new Regex(@"\s+", RegexOptions.Compiled);
+
         private static readonly Regex ActivityPlaybackCnRe =
-            new Regex(@"^(?<user>.+?)\s+在\s+.+?\s+上(?:开始播放|停止播放|正在播放|已完成播放|已停止播放)\s+(?<title>.+)$", RegexOptions.Compiled);
+            new Regex(@"^(?<user>.+?) 在 .+? 上(?:开始|開始|停止|正在|已完成|已停止)播放 (?<title>.+)$", RegexOptions.Compiled);
+
+        private static readonly Regex ActivityPlaybackHkRe =
+            new Regex(@"^(?<user>.+?) (?:正在|已在) .+? 上(?:完成|停止)?播放 (?<title>.+)$", RegexOptions.Compiled);
+
+        private static readonly Regex ActivityPlaybackTwRe =
+            new Regex(@"^(?<user>.+?) (?:正在|已經在|已在) .+? (?:停止|完成)?播放 (?<title>.+)$", RegexOptions.Compiled);
 
         private static readonly Regex ActivityPlaybackEnRe =
-            new Regex(@"^(?<user>.+?)\s+(?:is playing|has finished playing|has stopped playing)\s+(?<title>.+)\s+on\s+.+$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            new Regex(@"^(?<user>.+?) (?:is playing|has started playing|has finished playing|has stopped playing) (?<title>.+) on .+$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ActivityPlaybackCnRevStopRe =
+            new Regex(@"^.+? 上 (?<user>.+?) 已(?:停止|完成)播放 (?<title>.+)$", RegexOptions.Compiled);
+
+        internal static bool IsPlaybackActivityType(string entryType)
+        {
+            return string.Equals(entryType, "VideoPlayback", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entryType, "VideoPlaybackStopped", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entryType, "playback.start", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entryType, "playback.stop", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsPlaybackStopType(string entryType)
+        {
+            return string.Equals(entryType, "VideoPlaybackStopped", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entryType, "playback.stop", StringComparison.OrdinalIgnoreCase);
+        }
 
         private static readonly Regex TitleNoiseRe =
             new Regex(@"[\s\p{P}\p{S}]+", RegexOptions.Compiled);
@@ -152,16 +178,18 @@ namespace Emby.DailyPicks.Services
         {
             userName = string.Empty;
             rawTitle = string.Empty;
-            if (!string.Equals(entryType, "VideoPlayback", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(entryType, "VideoPlaybackStopped", StringComparison.OrdinalIgnoreCase))
+            if (!IsPlaybackActivityType(entryType))
             {
                 return false;
             }
 
-            var text = (entryName ?? string.Empty).Trim();
+            var text = WsCollapseRe.Replace((entryName ?? string.Empty).Trim(), " ");
             if (text.Length == 0) return false;
             var m = ActivityPlaybackCnRe.Match(text);
+            if (!m.Success) m = ActivityPlaybackHkRe.Match(text);
+            if (!m.Success) m = ActivityPlaybackTwRe.Match(text);
             if (!m.Success) m = ActivityPlaybackEnRe.Match(text);
+            if (!m.Success && IsPlaybackStopType(entryType)) m = ActivityPlaybackCnRevStopRe.Match(text);
             if (!m.Success) return false;
 
             userName = m.Groups["user"].Value.Trim();
@@ -219,8 +247,7 @@ namespace Emby.DailyPicks.Services
                             var entryUtc = entry.Date.UtcDateTime;
                             if (!oldestSeenUtc.HasValue || entryUtc < oldestSeenUtc.Value) oldestSeenUtc = entryUtc;
 
-                            if (!string.Equals(entry.Type, "VideoPlayback", StringComparison.OrdinalIgnoreCase) &&
-                                !string.Equals(entry.Type, "VideoPlaybackStopped", StringComparison.OrdinalIgnoreCase))
+                            if (!IsPlaybackActivityType(entry.Type))
                             {
                                 continue;
                             }

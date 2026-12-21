@@ -1223,7 +1223,7 @@ namespace Emby.DailyPicks.Tests
         [Fact]
         public void ManualMarkedWatch_DistinguishedViaActivityLog_ExcludedFromPostBingeAndLowerWeight()
         {
-            // 1. Verify CN & EN Emby ActivityLog parser
+            // 1. Verify CN / HK / TW / EN Emby 4.8–4.11+ ActivityLog parser
             Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
                 "VideoPlaybackStopped",
                 "ciel 在 iPad 上停止播放 武林外传 - 邢捕头勇破杀鸡案",
@@ -1239,6 +1239,44 @@ namespace Emby.DailyPicks.Tests
                 out var enTitle));
             Assert.Equal("Alice", enUser);
             Assert.Equal("Murder on the Orient Express", enTitle);
+
+            Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "playback.start",
+                "compat_tester 在 CompatTestTV 上开始播放 “骗骗”喜欢你",
+                out var u410Start,
+                out var t410Start));
+            Assert.Equal("compat_tester", u410Start);
+            Assert.Equal("“骗骗”喜欢你", t410Start);
+
+            Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "playback.stop",
+                "CompatTestTV 上 compat_tester 已停止播放 命运石之门 - S0, Ep1 - 横行跋扈的漫游廦",
+                out var u410Stop,
+                out var t410Stop));
+            Assert.Equal("compat_tester", u410Stop);
+            Assert.Equal("命运石之门 - S0, Ep1 - 横行跋扈的漫游廦", t410Stop);
+
+            Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "playback.stop",
+                "alice 已在 Apple TV 上完成播放 沙丘",
+                out var uHk,
+                out var tHk));
+            Assert.Equal("alice", uHk);
+            Assert.Equal("沙丘", tHk);
+
+            Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "playback.stop",
+                "bob 已經在 Infuse 停止播放 奧本海默",
+                out var uTw,
+                out var tTw));
+            Assert.Equal("bob", uTw);
+            Assert.Equal("奧本海默", tTw);
+
+            Assert.False(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
+                "playback.start",
+                "Apple TV 上 alice 已停止播放 沙丘",
+                out _,
+                out _));
 
             Assert.False(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
                 "AuthenticationSucceeded",
