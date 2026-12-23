@@ -41,6 +41,8 @@ namespace Emby.DailyPicks.Engine
         private readonly TfIdfCorpus _sharedCorpus;
         private readonly Dictionary<long, float[]> _itemEmbeddings;
         private readonly string _discoveryBoostTag;
+        private readonly List<ExternalUserProfileData> _scopedExternalProfiles;
+        private readonly bool _allowPersonalComments;
         private readonly HashSet<long> _scopedPlayedIds;
         private readonly HashSet<long> _discoveredIds = new HashSet<long>();
         private readonly Dictionary<string, int> _usageCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -57,7 +59,8 @@ namespace Emby.DailyPicks.Engine
             DateTime? nowUtcOverride = null,
             TfIdfCorpus sharedCorpus = null,
             Dictionary<long, float[]> itemEmbeddings = null,
-            string discoveryBoostTag = null)
+            string discoveryBoostTag = null,
+            IReadOnlyList<ExternalUserProfileData> scopedExternalProfiles = null)
         {
             // Deduplicate by InternalId and let scored recalledCandidates overwrite unscored originals
             // so SignalHits, EffectiveRating, and IsLowVoteOutlier are preserved in get_item_detail & search_library.
@@ -139,7 +142,7 @@ namespace Emby.DailyPicks.Engine
                     if (inter == null || inter.ItemInternalId <= 0) continue;
                     if (userFilter != null && !userFilter.Contains(NormalizeUid(inter.UserId))) continue;
                     _scopedInteractions.Add(inter);
-                    if (inter.Played) _scopedPlayedIds.Add(inter.ItemInternalId);
+                    if (inter.Played || inter.IsExternalWatched) _scopedPlayedIds.Add(inter.ItemInternalId);
                 }
             }
 
@@ -149,6 +152,19 @@ namespace Emby.DailyPicks.Engine
             _sharedCorpus = sharedCorpus;
             _itemEmbeddings = itemEmbeddings;
             _discoveryBoostTag = (discoveryBoostTag ?? string.Empty).Trim();
+            // Fail-closed: collective mode (userFilter == null) and empty non-null scope both disallow personal external profiles
+            if (userFilter == null || userFilter.Count == 0)
+            {
+                _scopedExternalProfiles = new List<ExternalUserProfileData>();
+            }
+            else
+            {
+                _scopedExternalProfiles = scopedExternalProfiles != null
+                    ? scopedExternalProfiles.Where(p => p != null).ToList()
+                    : new List<ExternalUserProfileData>();
+            }
+
+            _allowPersonalComments = userFilter != null && userFilter.Count == 1 && _scopedExternalProfiles.Count == 1;
         }
 
         public IReadOnlyList<CandidateItem> EligiblePool => _eligiblePool;
@@ -204,10 +220,10 @@ namespace Emby.DailyPicks.Engine
                 new LlmToolDefinition
                 {
                     Name = "get_user_watch_history",
-                    Description = "查看当前用户的观影细账，可区分真实播放看过、手动标记已看、红心收藏与中途弃剧记录，也可按题材过滤。",
+                    Description = "查看当前用户的观影细账，可区分真实播放看过、手动标记已看、红心收藏、中途弃剧，以及豆瓣高星心头好(douban_loved)、近期想看风向(douban_wish)与低星避雷(douban_disliked，含库外片单与短评)，也可按题材过滤。",
                     ParametersJson =
                         "{\"type\":\"object\",\"properties\":{" +
-                        "\"category\":{\"type\":\"string\",\"enum\":[\"real_watched\",\"manual_marked\",\"favorites\",\"abandoned\",\"all\"],\"description\":\"维度：real_watched(真实播放)、manual_marked(手动标已看)、favorites(收藏)、abandoned(弃剧)、all(全部)\"}," +
+                        "\"category\":{\"type\":\"string\",\"enum\":[\"real_watched\",\"manual_marked\",\"favorites\",\"abandoned\",\"douban_loved\",\"douban_wish\",\"douban_disliked\",\"all\"],\"description\":\"维度：real_watched(真实播放)、manual_marked(手动标已看)、favorites(收藏)、abandoned(弃剧)、douban_loved(豆瓣4-5星好评含库外)、douban_wish(豆瓣想看风向含库外)、douban_disliked(豆瓣1-2星避雷含库外)、all(全部)\"}," +
                         "\"genre\":{\"type\":\"string\",\"description\":\"可选题材过滤词\"}," +
                         "\"limit\":{\"type\":\"integer\",\"description\":\"返回条数上限（1-20，默认 12）\"}" +
                         "}}"
@@ -505,12 +521,17 @@ namespace Emby.DailyPicks.Engine
             var genre = GetStringArg(args, "genre", 30);
             var limit = GetIntArg(args, "limit", 12, 1, 20);
 
-            var byItem = new Dictionary<long, (CandidateItem Item, bool IsFavorite, bool IsManualMarked, bool IsAbandoned, DateTime? LatestUtc, int Users)>();
+            if (category == "douban_loved" || category == "douban_wish" || category == "douban_disliked")
+            {
+                return ExecuteGetDoubanTasteHistory(category, genre, limit);
+            }
+
+            var byItem = new Dictionary<long, (CandidateItem Item, bool IsFavorite, bool IsManualMarked, bool IsAbandoned, DateTime? LatestUtc, int Users, int MaxDoubanStar)>();
             foreach (var inter in _scopedInteractions)
             {
                 var include = category == "all"
                     || (category == "real_watched" && inter.Played && !inter.IsManualMarked)
-                    || (category == "manual_marked" && inter.Played && inter.IsManualMarked)
+                    || (category == "manual_marked" && (inter.Played || inter.IsExternalWatched) && inter.IsManualMarked)
                     || (category == "favorites" && inter.IsFavorite)
                     || (category == "abandoned" && inter.IsAbandoned);
                 if (!include) continue;
@@ -534,16 +555,18 @@ namespace Emby.DailyPicks.Engine
                         prev.IsManualMarked && inter.IsManualMarked,
                         prev.IsAbandoned || inter.IsAbandoned,
                         latest,
-                        prev.Users + 1);
+                        prev.Users + 1,
+                        Math.Max(prev.MaxDoubanStar, inter.ExternalRating));
                 }
                 else
                 {
-                    byItem[item.InternalId] = (item, inter.IsFavorite, inter.IsManualMarked, inter.IsAbandoned, inter.LastPlayedDateUtc, 1);
+                    byItem[item.InternalId] = (item, inter.IsFavorite, inter.IsManualMarked, inter.IsAbandoned, inter.LastPlayedDateUtc, 1, inter.ExternalRating);
                 }
             }
 
             var ordered = byItem.Values
                 .OrderByDescending(x => x.IsFavorite)
+                .ThenByDescending(x => x.MaxDoubanStar >= 4 ? 1 : 0)
                 .ThenByDescending(x => x.LatestUtc ?? DateTime.MinValue)
                 .ThenByDescending(x => x.Users)
                 .Take(limit)
@@ -561,6 +584,7 @@ namespace Emby.DailyPicks.Engine
                 AppendStringArray(entry, "genres", x.Item.Genres, 3, 20);
                 entry.Append($",\"favorite\":{(x.IsFavorite ? "true" : "false")}");
                 entry.Append($",\"manual_marked\":{(x.IsManualMarked ? "true" : "false")}");
+                if (x.MaxDoubanStar > 0) entry.Append($",\"douban_star\":{x.MaxDoubanStar}");
                 if (x.IsAbandoned) entry.Append(",\"abandoned\":true");
                 if (x.Users > 1) entry.Append($",\"users\":{x.Users}");
                 if (x.LatestUtc.HasValue)
@@ -574,6 +598,108 @@ namespace Emby.DailyPicks.Engine
                 if (itemJsons.Count > 0 && approxLen + entryStr.Length + 8 > MaxOutputChars) break;
                 itemJsons.Add(entryStr);
                 approxLen += entryStr.Length + 1;
+            }
+
+            var sb = new StringBuilder(approxLen + 48);
+            sb.Append('{');
+            sb.Append($"\"category\":{LlmCurator.JsonString(category)},");
+            sb.Append($"\"count\":{itemJsons.Count},");
+            sb.Append("\"items\":[");
+            sb.Append(string.Join(",", itemJsons));
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private string ExecuteGetDoubanTasteHistory(string category, string genre, int limit)
+        {
+            if (_scopedExternalProfiles == null || _scopedExternalProfiles.Count == 0)
+            {
+                return $"{{\"category\":{LlmCurator.JsonString(category)},\"count\":0,\"items\":[]}}";
+            }
+
+            var wantLoved = category == "douban_loved";
+            var wantWish = category == "douban_wish";
+
+            IEnumerable<ExternalTasteSample> ordered;
+            if (wantWish)
+            {
+                // Round-robin interleave across scoped profiles so Partner B is not starved in Couple Mode
+                var lists = _scopedExternalProfiles
+                    .Select(p => (p.WishExamples ?? Enumerable.Empty<ExternalTasteSample>()).Where(s => s != null && !string.IsNullOrWhiteSpace(s.Title)).ToList())
+                    .Where(l => l.Count > 0)
+                    .ToList();
+                var interleaved = new List<ExternalTasteSample>();
+                for (var idx = 0; lists.Count > 0; idx++)
+                {
+                    var any = false;
+                    foreach (var l in lists)
+                    {
+                        if (idx >= l.Count) continue;
+                        any = true;
+                        interleaved.Add(l[idx]);
+                    }
+
+                    if (!any) break;
+                }
+
+                ordered = interleaved;
+            }
+            else
+            {
+                var pool = _scopedExternalProfiles
+                    .SelectMany(p => wantLoved
+                        ? (p.LovedExamples ?? Enumerable.Empty<ExternalTasteSample>())
+                        : (p.DislikedExamples ?? Enumerable.Empty<ExternalTasteSample>()))
+                    .Where(s => s != null && !string.IsNullOrWhiteSpace(s.Title));
+                ordered = wantLoved
+                    ? pool.OrderByDescending(s => s.Rating).ThenByDescending(s => _allowPersonalComments && !string.IsNullOrEmpty(s.Comment) ? 1 : 0)
+                    : pool.OrderBy(s => s.Rating).ThenByDescending(s => _allowPersonalComments && !string.IsNullOrEmpty(s.Comment) ? 1 : 0);
+            }
+
+            if (!string.IsNullOrEmpty(genre))
+            {
+                ordered = ordered.Where(s =>
+                    (s.Genres != null && s.Genres.Any(g => g != null && g.IndexOf(genre, StringComparison.OrdinalIgnoreCase) >= 0)) ||
+                    (_allowPersonalComments && s.Tags != null && s.Tags.Any(t => t != null && t.IndexOf(genre, StringComparison.OrdinalIgnoreCase) >= 0)));
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var itemJsons = new List<string>();
+            var approxLen = 64;
+            foreach (var s in ordered)
+            {
+                if (!seen.Add(s.Title.Trim())) continue;
+                var entry = new StringBuilder(192);
+                entry.Append('{');
+                entry.Append($"\"title\":{LlmCurator.JsonString(CleanSnippet(s.Title, 48))},");
+                entry.Append($"\"type\":{LlmCurator.JsonString(CleanSnippet(string.IsNullOrWhiteSpace(s.MediaType) ? "Movie" : s.MediaType, 16))},");
+                var cleanYear = CleanSnippet(s.Year, 8);
+                if (!string.IsNullOrEmpty(cleanYear)) entry.Append($"\"year\":{LlmCurator.JsonString(cleanYear)},");
+                if (s.Rating > 0) entry.Append($"\"douban_star\":{s.Rating},");
+                entry.Append($"\"in_library\":{(s.IsInLibrary ? "true" : "false")}");
+                if (s.Genres != null && s.Genres.Count > 0)
+                {
+                    entry.Append(',');
+                    AppendStringArray(entry, "genres", s.Genres, 3, 20);
+                }
+
+                if (_allowPersonalComments && s.Tags != null && s.Tags.Count > 0)
+                {
+                    entry.Append(',');
+                    AppendStringArray(entry, "tags", s.Tags, 3, 20);
+                }
+
+                if (_allowPersonalComments && !string.IsNullOrWhiteSpace(s.Comment))
+                {
+                    entry.Append($",\"comment\":{LlmCurator.JsonString(CleanSnippet(s.Comment, 64))}");
+                }
+
+                entry.Append('}');
+                var entryStr = entry.ToString();
+                if (itemJsons.Count > 0 && approxLen + entryStr.Length + 8 > MaxOutputChars) break;
+                itemJsons.Add(entryStr);
+                approxLen += entryStr.Length + 1;
+                if (itemJsons.Count >= limit) break;
             }
 
             var sb = new StringBuilder(approxLen + 48);

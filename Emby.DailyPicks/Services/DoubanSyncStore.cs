@@ -24,7 +24,10 @@ namespace Emby.DailyPicks.Services
         public string Type { get; set; } = string.Empty; // "movie" or "tv"
         public string Status { get; set; } = string.Empty; // "done", "wish", "doing"
         public int Rating { get; set; } // 0 = unrated, 1..5 stars
+        public double PublicRating { get; set; } // 0..10 Douban public subject score
         public string CreateTime { get; set; } = string.Empty; // "YYYY-MM-DD HH:MM:SS" CST
+        public string Comment { get; set; } = string.Empty; // sanitized personal short review
+        public List<string> Tags { get; set; } = new List<string>();
         public List<string> Genres { get; set; } = new List<string>();
         public List<string> Directors { get; set; } = new List<string>();
         public List<string> Actors { get; set; } = new List<string>();
@@ -36,6 +39,7 @@ namespace Emby.DailyPicks.Services
         public string DoubanId { get; set; } = string.Empty;
         public string Nickname { get; set; } = string.Empty;
         public string LastSyncUtc { get; set; } = string.Empty;
+        public int CacheSchemaVersion { get; set; }
         public bool FullDoneBackfill { get; set; }
         public bool FullWishBackfill { get; set; }
         public List<DoubanInterestItem> DoneItems { get; set; } = new List<DoubanInterestItem>();
@@ -73,9 +77,10 @@ namespace Emby.DailyPicks.Services
     /// </summary>
     public static class DoubanSyncStore
     {
+        private const int CurrentCacheSchemaVersion = 2; // v2: status=mark wishlist fix + PublicRating/Comment/Tags + total-based pagination
         private const int PageSize = 50;
         private const int MaxInitialDonePages = 30; // up to 1,500 watched items per user on initial backfill
-        private const int MaxInitialWishPages = 6;  // up to 300 wishlist items
+        private const int MaxInitialWishPages = 16; // up to 800 wishlist items (Douban Rexxar uses status=mark)
         private const int MaxIncrementalPages = 6;  // safety cap per incremental sync
         private const int MaxResponseBytes = 2 * 1024 * 1024;
         private static readonly TimeSpan MinSyncInterval = TimeSpan.FromHours(12);
@@ -273,7 +278,7 @@ namespace Emby.DailyPicks.Services
                 }
 
                 var (wishStatus, wishJson) = await GetJsonAsync(
-                    $"https://m.douban.com/rexxar/api/v2/user/{Uri.EscapeDataString(id)}/interests?type=movie&status=wish&count=1&start=0",
+                    $"https://m.douban.com/rexxar/api/v2/user/{Uri.EscapeDataString(id)}/interests?type=movie&status=mark&count=1&start=0",
                     cancellationToken).ConfigureAwait(false);
                 if ((int)wishStatus >= 200 && (int)wishStatus < 300 && !string.IsNullOrWhiteSpace(wishJson))
                 {
@@ -350,14 +355,22 @@ namespace Emby.DailyPicks.Services
                         doc.Users[did] = ucache;
                     }
 
+                    var needsSchemaUpgrade = ucache.CacheSchemaVersion < CurrentCacheSchemaVersion;
                     var lastSync = ParseIsoUtc(ucache.LastSyncUtc);
                     if (!forceRefresh &&
+                        !needsSchemaUpgrade &&
                         ucache.FullDoneBackfill &&
                         ucache.FullWishBackfill &&
                         lastSync.HasValue &&
                         (nowUtc - lastSync.Value) < MinSyncInterval)
                     {
                         continue;
+                    }
+
+                    if (needsSchemaUpgrade)
+                    {
+                        ucache.FullDoneBackfill = false;
+                        ucache.FullWishBackfill = false;
                     }
 
                     try
@@ -413,6 +426,7 @@ namespace Emby.DailyPicks.Services
                         else
                         {
                             ucache.FullWishBackfill = true;
+                            ucache.CacheSchemaVersion = CurrentCacheSchemaVersion;
                             dirty = true;
                         }
 
@@ -489,11 +503,13 @@ namespace Emby.DailyPicks.Services
             var reachedEnd = false;
             var hitKnownStop = false;
 
+            // Douban Rexxar API uses status=mark for wishlist ("想看"); passing status=wish returns ALL statuses mixed!
+            var apiStatus = string.Equals(status, "wish", StringComparison.OrdinalIgnoreCase) ? "mark" : status;
             for (var page = 0; page < maxPages; page++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var start = page * PageSize;
-                var url = $"https://m.douban.com/rexxar/api/v2/user/{Uri.EscapeDataString(doubanId)}/interests?type=movie&status={status}&count={PageSize}&start={start}";
+                var url = $"https://m.douban.com/rexxar/api/v2/user/{Uri.EscapeDataString(doubanId)}/interests?type=movie&status={apiStatus}&count={PageSize}&start={start}";
                 var (httpStatus, json) = await GetJsonAsync(url, cancellationToken).ConfigureAwait(false);
                 if (IsRateLimited(httpStatus))
                 {
@@ -525,7 +541,8 @@ namespace Emby.DailyPicks.Services
                     if (isIncremental &&
                         existingBySid.TryGetValue(item.SubjectId, out var prev) &&
                         string.Equals(prev.CreateTime, item.CreateTime, StringComparison.Ordinal) &&
-                        prev.Rating == item.Rating)
+                        prev.Rating == item.Rating &&
+                        string.Equals(prev.Comment ?? string.Empty, item.Comment ?? string.Empty, StringComparison.Ordinal))
                     {
                         hitKnownStop = true;
                         break;
@@ -582,6 +599,16 @@ namespace Emby.DailyPicks.Services
         internal static DoubanInterestItem ParseInterestEntry(Dictionary<string, object> raw, string status)
         {
             if (raw == null) return null;
+            var rawStatus = GetStr(raw, "status").ToLowerInvariant();
+            if (!string.IsNullOrEmpty(rawStatus))
+            {
+                var expectedRaw = string.Equals(status, "wish", StringComparison.OrdinalIgnoreCase) ? "mark" : status.ToLowerInvariant();
+                if (!string.Equals(rawStatus, expectedRaw, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+            }
+
             var subj = raw.TryGetValue("subject", out var so) ? so as Dictionary<string, object> : null;
             if (subj == null) return null;
 
@@ -605,6 +632,28 @@ namespace Emby.DailyPicks.Services
             {
                 ratingVal = GetInt(rDict, "value");
                 if (ratingVal < 0 || ratingVal > 5) ratingVal = 0;
+            }
+
+            var publicRating = 0.0;
+            if (subj.TryGetValue("rating", out var srObj) && srObj is Dictionary<string, object> srDict)
+            {
+                publicRating = GetDouble(srDict, "value");
+                if (publicRating < 0 || publicRating > 10.0) publicRating = 0.0;
+            }
+
+            var comment = SanitizeShortText(GetStr(raw, "comment"), 100);
+            var userTags = new List<string>();
+            if (raw.TryGetValue("tags", out var tObj) && tObj is List<object> tList)
+            {
+                foreach (var t in tList)
+                {
+                    var ts = SanitizeShortText(t?.ToString(), 20);
+                    if (!string.IsNullOrEmpty(ts) && !userTags.Contains(ts))
+                    {
+                        userTags.Add(ts);
+                        if (userTags.Count >= 6) break;
+                    }
+                }
             }
 
             var genres = new List<string>();
@@ -648,7 +697,10 @@ namespace Emby.DailyPicks.Services
                 Type = stype,
                 Status = status,
                 Rating = ratingVal,
+                PublicRating = publicRating,
                 CreateTime = GetStr(raw, "create_time"),
+                Comment = comment,
+                Tags = userTags,
                 Genres = genres,
                 Directors = directors,
                 Actors = actors,
@@ -693,6 +745,10 @@ namespace Emby.DailyPicks.Services
                 }
             }
 
+            var doneSubjectIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var doneTitleTypeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var offLibWishCount = 0;
+
             void ProcessList(List<DoubanInterestItem> list)
             {
                 if (list == null || list.Count == 0) return;
@@ -700,8 +756,31 @@ namespace Emby.DailyPicks.Services
                 {
                     if (it == null || string.IsNullOrWhiteSpace(it.Title)) continue;
 
+                    var isDone = string.Equals(it.Status, "done", StringComparison.OrdinalIgnoreCase);
+                    var isWish = string.Equals(it.Status, "wish", StringComparison.OrdinalIgnoreCase);
                     var isTv = string.Equals(it.Type, "tv", StringComparison.OrdinalIgnoreCase);
                     var (baseTitle, expSeason) = ParseSeasonFromTitle(it.Title);
+                    var exactTitle = NormalizeTitle(it.Title);
+                    var exactKey = !string.IsNullOrEmpty(exactTitle)
+                        ? ((isTv ? "tv:" : "movie:") + exactTitle + ":" + (it.Year ?? string.Empty).Trim())
+                        : string.Empty;
+
+                    if (isDone)
+                    {
+                        if (!string.IsNullOrWhiteSpace(it.SubjectId)) doneSubjectIds.Add(it.SubjectId);
+                        if (!string.IsNullOrEmpty(exactKey)) doneTitleTypeKeys.Add(exactKey);
+                    }
+                    else if (isWish)
+                    {
+                        // Guard against stale wish cache overlapping the exact same subject (preserves unwatched TV sequel seasons!)
+                        var hasSid = !string.IsNullOrWhiteSpace(it.SubjectId);
+                        if ((hasSid && doneSubjectIds.Contains(it.SubjectId)) ||
+                            (!hasSid && !string.IsNullOrEmpty(exactKey) && doneTitleTypeKeys.Contains(exactKey)))
+                        {
+                            continue;
+                        }
+                    }
+
                     int? dYear = int.TryParse(it.Year, NumberStyles.Integer, CultureInfo.InvariantCulture, out var dy) ? (int?)dy : null;
 
                     CandidateItem hit = null;
@@ -749,10 +828,22 @@ namespace Emby.DailyPicks.Services
                             Interest = it,
                         });
                     }
-                    else if (string.Equals(it.Status, "done", StringComparison.OrdinalIgnoreCase))
+                    else if (isDone)
                     {
                         // Out-of-library Douban watched item -> enrich user's off-library feature profile!
-                        AccumulateOffLibraryItem(extProfile, it);
+                        AccumulateOffLibraryItem(extProfile, it, countSample: true);
+                    }
+                    else if (isWish && offLibWishCount < 40)
+                    {
+                        // Cap off-library wish feature accumulation to 40 newest wishes & damp sample count so hoarded wishlists never drown out watched history
+                        offLibWishCount++;
+                        AccumulateOffLibraryItem(extProfile, it, countSample: (offLibWishCount % 4 == 1 && offLibWishCount <= 40));
+                    }
+
+                    // Collect high-signal 5★/4★ favorites, 1–2★ dislikes, and wishlist cravings (in-library & off-library) for LLM taste context & tools
+                    if (isDone || isWish)
+                    {
+                        RecordTasteSample(extProfile, it, isInLibrary: hit != null);
                     }
                 }
             }
@@ -761,26 +852,180 @@ namespace Emby.DailyPicks.Services
             ProcessList(userCache.WishItems);
             ProcessList(userCache.DoingItems);
 
+            FinalizeTasteSamples(extProfile);
+
             return (matched, extProfile);
         }
 
-        private static void AccumulateOffLibraryItem(ExternalUserProfileData profile, DoubanInterestItem it)
+        private static void RecordTasteSample(ExternalUserProfileData profile, DoubanInterestItem it, bool isInLibrary)
         {
-            // 5★ -> +1.8, 4★ -> +1.1, unrated/3★ -> +0.35; 2★ -> -0.75, 1★ -> -1.3
+            if (profile == null || it == null || string.IsNullOrWhiteSpace(it.Title)) return;
+            var isWish = string.Equals(it.Status, "wish", StringComparison.OrdinalIgnoreCase);
+            if (!isWish && it.Rating != 5 && it.Rating != 4 && it.Rating != 1 && it.Rating != 2) return;
+
+            var sample = new ExternalTasteSample
+            {
+                Title = SanitizeShortText(it.Title, 48),
+                Year = it.Year ?? string.Empty,
+                MediaType = string.Equals(it.Type, "tv", StringComparison.OrdinalIgnoreCase) ? "Series" : "Movie",
+                Rating = isWish ? 0 : it.Rating,
+                PublicRating = it.PublicRating,
+                Comment = SanitizeShortText(it.Comment, 80),
+                Tags = it.Tags != null ? it.Tags.Where(x => !string.IsNullOrWhiteSpace(x)).Take(4).ToList() : new List<string>(),
+                Genres = it.Genres != null ? it.Genres.Where(x => !string.IsNullOrWhiteSpace(x)).Take(3).ToList() : new List<string>(),
+                IsInLibrary = isInLibrary,
+            };
+
+            if (isWish)
+            {
+                if (profile.WishExamples.Count < 40) profile.WishExamples.Add(sample);
+            }
+            else if (it.Rating >= 4)
+            {
+                // Do not prematurely truncate before FinalizeTasteSamples prioritizes 5★ ahead of 4★
+                profile.LovedExamples.Add(sample);
+            }
+            else
+            {
+                // Do not prematurely truncate before FinalizeTasteSamples prioritizes 1★ ahead of 2★
+                profile.DislikedExamples.Add(sample);
+            }
+        }
+
+        private static string SampleDedupKey(ExternalTasteSample s)
+        {
+            var nt = NormalizeTitle(s?.Title);
+            return !string.IsNullOrEmpty(nt) ? nt : (s?.Title ?? string.Empty).Trim();
+        }
+
+        private static void FinalizeTasteSamples(ExternalUserProfileData profile)
+        {
+            if (profile == null) return;
+            if (profile.LovedExamples.Count > 0)
+            {
+                // DoneItems is newest-first; prioritize 5★ (especially with comments) before 4★, deduplicated by title
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                profile.LovedExamples = profile.LovedExamples
+                    .OrderByDescending(s => s.Rating)
+                    .ThenByDescending(s => !string.IsNullOrEmpty(s.Comment) ? 1 : 0)
+                    .Where(s => seen.Add(SampleDedupKey(s)))
+                    .Take(20)
+                    .ToList();
+            }
+
+            if (profile.DislikedExamples.Count > 0)
+            {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                profile.DislikedExamples = profile.DislikedExamples
+                    .OrderBy(s => s.Rating) // 1★ before 2★
+                    .ThenByDescending(s => !string.IsNullOrEmpty(s.Comment) ? 1 : 0)
+                    .Where(s => seen.Add(SampleDedupKey(s)))
+                    .Take(12)
+                    .ToList();
+            }
+
+            if (profile.WishExamples.Count > 0)
+            {
+                // WishItems is newest-first (most recent cravings first)
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                profile.WishExamples = profile.WishExamples
+                    .Where(s => seen.Add(SampleDedupKey(s)))
+                    .Take(16)
+                    .ToList();
+            }
+        }
+
+        internal static string SanitizeShortText(string raw, int maxLen)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || maxLen <= 0) return string.Empty;
+            var sb = new StringBuilder(Math.Min(raw.Length, maxLen + 8));
+            var lastSpace = false;
+            for (var i = 0; i < raw.Length; i++)
+            {
+                var ch = raw[i];
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (i + 1 < raw.Length && char.IsLowSurrogate(raw[i + 1]))
+                    {
+                        if (sb.Length + 2 > maxLen + 1) break;
+                        sb.Append(ch);
+                        sb.Append(raw[i + 1]);
+                        i++;
+                        lastSpace = false;
+                    }
+
+                    continue;
+                }
+
+                if (char.IsLowSurrogate(ch)) continue;
+                var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
+                if (char.IsControl(ch) || cat == UnicodeCategory.Format || ch == '\r' || ch == '\n' || ch == '\t')
+                {
+                    if (!lastSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        lastSpace = true;
+                    }
+
+                    continue;
+                }
+
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (!lastSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        lastSpace = true;
+                    }
+
+                    continue;
+                }
+
+                sb.Append(ch);
+                lastSpace = false;
+                if (sb.Length >= maxLen + 1) break;
+            }
+
+            var clean = sb.ToString().Trim();
+            if (clean.Length > maxLen)
+            {
+                if (maxLen == 1) return clean.Substring(0, 1);
+                var cut = maxLen - 1;
+                if (cut > 0 && char.IsHighSurrogate(clean[cut - 1])) cut--;
+                clean = (cut > 0 ? clean.Substring(0, cut).TrimEnd() : string.Empty) + "…";
+            }
+
+            return clean;
+        }
+
+        private static void AccumulateOffLibraryItem(ExternalUserProfileData profile, DoubanInterestItem it, bool countSample = true)
+        {
+            // Done: 5★ -> +1.8, 4★ -> +1.1, unrated/3★ -> +0.35; 2★ -> -0.75, 1★ -> -1.3
+            // Wish: +0.40 (moderate active appetite signal, capped at 40 newest off-library wishes)
             double weight;
             bool isNegative = false;
-            switch (it.Rating)
+            if (string.Equals(it.Status, "wish", StringComparison.OrdinalIgnoreCase))
             {
-                case 5: weight = 1.8; break;
-                case 4: weight = 1.1; break;
-                case 2: weight = 0.75; isNegative = true; break;
-                case 1: weight = 1.3; isNegative = true; break;
-                default: weight = 0.35; break;
+                weight = 0.40;
+            }
+            else
+            {
+                switch (it.Rating)
+                {
+                    case 5: weight = 1.8; break;
+                    case 4: weight = 1.1; break;
+                    case 2: weight = 0.75; isNegative = true; break;
+                    case 1: weight = 1.3; isNegative = true; break;
+                    default: weight = 0.35; break;
+                }
             }
 
             var target = isNegative ? profile.NegativeFeatures : profile.PositiveFeatures;
-            if (isNegative) profile.NegativeSampleCount++;
-            else profile.PositiveSampleCount++;
+            if (countSample)
+            {
+                if (isNegative) profile.NegativeSampleCount++;
+                else profile.PositiveSampleCount++;
+            }
 
             if (it.Genres != null)
             {
@@ -957,6 +1202,18 @@ namespace Emby.DailyPicks.Services
             if (v is int i) return i;
             if (v is double d) return (int)Math.Round(d);
             return int.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+        }
+
+        private static double GetDouble(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.TryGetValue(key, out var v) || v == null) return 0.0;
+            double result;
+            if (v is double d) result = d;
+            else if (v is float f) result = f;
+            else if (v is long l) result = l;
+            else if (v is int i) result = i;
+            else if (!double.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out result)) return 0.0;
+            return (double.IsNaN(result) || double.IsInfinity(result)) ? 0.0 : result;
         }
 
         private static List<string> ExtractNameList(Dictionary<string, object> dict, string key, int max)

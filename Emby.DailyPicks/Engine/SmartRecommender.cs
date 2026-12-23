@@ -419,6 +419,38 @@ namespace Emby.DailyPicks.Engine
                 }
             }
 
+            // Peer Douban High-Star Endorsement (other mapped users gave 4-5★ and zero 1-2★ from anyone including self!)
+            var peerDoubanHighUsers = new Dictionary<long, Dictionary<string, int>>();
+            var peerDoubanLowItems = new HashSet<long>();
+            if (rich)
+            {
+                foreach (var x in allInteractions)
+                {
+                    if (x == null || x.ItemInternalId <= 0 || x.ExternalRating <= 0) continue;
+                    if (x.ExternalRating <= 2)
+                    {
+                        peerDoubanLowItems.Add(x.ItemInternalId);
+                        continue;
+                    }
+
+                    if (targetUids.Count > 0 && targetUids.Contains(x.UserId)) continue;
+                    if (x.ExternalRating >= 4)
+                    {
+                        if (!peerDoubanHighUsers.TryGetValue(x.ItemInternalId, out var uMap))
+                        {
+                            uMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                            peerDoubanHighUsers[x.ItemInternalId] = uMap;
+                        }
+
+                        var uidKey = string.IsNullOrWhiteSpace(x.UserId) ? "_anon" : x.UserId;
+                        if (!uMap.TryGetValue(uidKey, out var prevStar) || x.ExternalRating > prevStar)
+                        {
+                            uMap[uidKey] = x.ExternalRating;
+                        }
+                    }
+                }
+            }
+
             // Personal Douban/External wishlist items scoped strictly to target user(s)
             var personalWishIds = new HashSet<long>();
             if (externalContext?.UserWishItemIds != null && externalContext.UserWishItemIds.Count > 0 && targetUids.Count > 0)
@@ -912,6 +944,38 @@ namespace Emby.DailyPicks.Engine
                             Delta = 0.10,
                             Label = rfavSet.Count >= 2 ? $"友邻近期红心热荐({rfavSet.Count}人)" : "友邻近期红心推荐",
                         });
+                    }
+
+                    // Peer Douban High-Star Endorsement (internal family口碑分: peers gave 4-5★ with zero 1-2★)
+                    if (!peerDoubanLowItems.Contains(item.InternalId) &&
+                        peerDoubanHighUsers.TryGetValue(item.InternalId, out var peerStarMap) &&
+                        peerStarMap.Count >= 1)
+                    {
+                        var peerCount = peerStarMap.Count;
+                        var avgStar = peerStarMap.Values.Average();
+                        if (peerCount >= 2 && avgStar >= 4.2)
+                        {
+                            var pdDelta = Math.Min(0.16, 0.10 + (peerCount - 2) * 0.025);
+                            ctxPos += pdDelta;
+                            item.SignalHits.Add(new SignalHit
+                            {
+                                Code = "peer_douban_high_star",
+                                Family = SignalFamily.Context,
+                                Delta = pdDelta,
+                                Label = $"同库亲友豆瓣高星({peerCount}人均{avgStar:0.0}★)",
+                            });
+                        }
+                        else if (peerCount == 1 && avgStar >= 5.0)
+                        {
+                            ctxPos += 0.08;
+                            item.SignalHits.Add(new SignalHit
+                            {
+                                Code = "peer_douban_high_star",
+                                Family = SignalFamily.Context,
+                                Delta = 0.08,
+                                Label = "同库亲友豆瓣5★力荐",
+                            });
+                        }
                     }
 
                     // Server Buzz (2+ peers watched in last 14d, strictly excluding self)

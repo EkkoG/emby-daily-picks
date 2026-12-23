@@ -2055,5 +2055,117 @@ namespace Emby.DailyPicks.Tests
             Assert.Contains(picked.First(x => x.InternalId == 2).SignalHits, h => h.Code == "chinese_audio");
             Assert.Contains(picked.First(x => x.InternalId == 3).SignalHits, h => h.Code == "peer_recent_fav");
         }
+
+        [Fact]
+        public void DoubanV630_CommentsWishProfile_PeerHighStar_AndLlmCuratorToolsIsolation()
+        {
+            // 1. ParseInterestEntry extracts subject.rating.value (PublicRating), sanitized Comment, Tags, and rejects cross-status mismatch
+            var rawJson = "{\"status\":\"done\",\"create_time\":\"2026-12-20 20:00:00\",\"rating\":{\"value\":5},\"comment\":\"镜头克制\\n余韵很长\\t极爱\",\"tags\":[\"经典\",\"华语\"],\"subject\":{\"id\":\"9001\",\"title\":\"一一\",\"type\":\"movie\",\"year\":\"2000\",\"rating\":{\"value\":9.1},\"genres\":[\"剧情\",\"家庭\"],\"directors\":[{\"name\":\"杨德昌\"}]}}";
+            var parsed = DoubanSyncStore.ParseInterestEntry(LlmCurator.MiniJson.Parse(rawJson) as Dictionary<string, object>, "done");
+            Assert.NotNull(parsed);
+            Assert.Equal(9.1, parsed.PublicRating, 1);
+            Assert.Equal("镜头克制 余韵很长 极爱", parsed.Comment);
+            Assert.Contains("经典", parsed.Tags);
+            // Cross-status guard: a "done" record must be rejected when parsing "wish" (expects raw status="mark")
+            Assert.Null(DoubanSyncStore.ParseInterestEntry(LlmCurator.MiniJson.Parse(rawJson) as Dictionary<string, object>, "wish"));
+
+            // 2. MatchAndBuildProfile records LovedExamples, DislikedExamples, WishExamples + skips overlapping Done/Wish
+            var cacheA = new DoubanUserCache
+            {
+                DoubanId = "alice_db",
+                DoneItems = new List<DoubanInterestItem>
+                {
+                    parsed,
+                    new DoubanInterestItem { SubjectId = "9002", Title = "某烂片", Year = "2024", Type = "movie", Status = "done", Rating = 1, Comment = "强行煽情受不了", Genres = new List<string> { "喜剧" } },
+                    new DoubanInterestItem { SubjectId = "9010", Title = "怪奇物语 第一季", Year = "2016", Type = "tv", Status = "done", Rating = 5, Genres = new List<string> { "科幻" } },
+                },
+                WishItems = new List<DoubanInterestItem>
+                {
+                    new DoubanInterestItem { SubjectId = "9002", Title = "某烂片", Year = "2024", Type = "movie", Status = "wish", Genres = new List<string> { "喜剧" } }, // overlaps done -> must be skipped!
+                    new DoubanInterestItem { SubjectId = "9015", Title = "怪奇物语 第五季", Year = "2025", Type = "tv", Status = "wish", Genres = new List<string> { "科幻" } }, // sequel season -> MUST be preserved!
+                    new DoubanInterestItem { SubjectId = "9003", Title = "牯岭街少年杀人事件", Year = "1991", Type = "movie", Status = "wish", Comment = "周末想补", Genres = new List<string> { "剧情" }, Directors = new List<string> { "杨德昌" } },
+                },
+            };
+            var (_, profileA) = DoubanSyncStore.MatchAndBuildProfile(cacheA, new List<CandidateItem>());
+            Assert.Equal(2, profileA.LovedExamples.Count);
+            Assert.Single(profileA.DislikedExamples);
+            Assert.Equal(2, profileA.WishExamples.Count);
+            Assert.Contains(profileA.WishExamples, w => w.Title == "怪奇物语 第五季");
+            Assert.Contains(profileA.WishExamples, w => w.Title == "牯岭街少年杀人事件");
+            Assert.True(profileA.PositiveFeatures.TryGetValue("p:杨德昌", out var dirW) && dirW > 2.0); // both 5★ done and wish contributed
+
+            var profileB = new ExternalUserProfileData
+            {
+                LovedExamples = new List<ExternalTasteSample>
+                {
+                    new ExternalTasteSample { Title = "用户B私密最爱", Year = "2022", Rating = 5, Comment = "用户B私人评论绝不能泄露", Tags = new List<string> { "私密标签B" } },
+                },
+            };
+
+            // 3. LlmCurator.BuildUserPrompt: single-user includes comments; couple hides comments/tags even when only 1 partner has Douban; collective omits personal profiles completely
+            var extCtx = new ExternalContextInfo();
+            extCtx.ExternalUserProfiles["uA"] = profileA;
+            extCtx.ExternalUserProfiles["uB"] = profileB;
+            var rule = new PickRule { Name = "r", MediaTypes = "Movie", Count = 1, ProfileUserId = "uA", SelectionMode = "SmartTaste", EnableRichDimensions = true };
+            var cand1 = new CandidateItem { InternalId = 1, Name = "候选甲", MediaType = "Movie", ProductionYear = 2021, CommunityRating = 8.0, VoteCount = 2000 };
+            var cand2 = new CandidateItem { InternalId = 2, Name = "候选乙", MediaType = "Movie", ProductionYear = 2021, CommunityRating = 8.0, VoteCount = 2000 };
+
+            var promptA = LlmCurator.BuildUserPrompt(rule, new[] { cand1 }, null, new DateTime(2026, 12, 23), 1, null, extCtx, compactForTools: true, scopedUserIds: new[] { "uA" });
+            Assert.Contains("douban_5star_favorites", promptA);
+            Assert.Contains("镜头克制 余韵很长 极爱", promptA);
+            Assert.Contains("douban_disliked_avoid", promptA);
+            Assert.Contains("强行煽情受不了", promptA);
+            Assert.Contains("douban_wishlist_craving", promptA);
+            Assert.Contains("牯岭街少年杀人事件", promptA);
+            Assert.DoesNotContain("用户B私密最爱", promptA);
+            Assert.DoesNotContain("用户B私人评论绝不能泄露", promptA);
+
+            // Couple mode where partner uC has NO Douban mapping -> must STILL suppress uA's personal comments/tags!
+            var promptCouple = LlmCurator.BuildUserPrompt(rule, new[] { cand1 }, null, new DateTime(2026, 12, 23), 1, null, extCtx, compactForTools: true, scopedUserIds: new[] { "uA", "uC" });
+            Assert.Contains("一一", promptCouple);
+            Assert.DoesNotContain("镜头克制 余韵很长 极爱", promptCouple);
+            Assert.DoesNotContain("周末想补", promptCouple);
+
+            // Collective shared BoxSet (scopedUserIds == null) must NOT leak individual personal profiles
+            var promptCollective = LlmCurator.BuildUserPrompt(rule, new[] { cand1 }, null, new DateTime(2026, 12, 23), 1, null, extCtx, compactForTools: true, scopedUserIds: null);
+            Assert.DoesNotContain("douban_5star_favorites", promptCollective);
+            Assert.DoesNotContain("douban_disliked_avoid", promptCollective);
+            Assert.DoesNotContain("douban_wishlist_craving", promptCollective);
+            Assert.DoesNotContain("用户B私人评论绝不能泄露", promptCollective);
+
+            // 4. LlmLibraryToolSession get_user_watch_history supports douban_loved / douban_wish / douban_disliked and fails closed on empty scope
+            var toolSession = new LlmLibraryToolSession(
+                new[] { cand1 }, new[] { cand1 }, new[] { cand1 }, new List<UserInteraction>(),
+                new[] { "uA" }, null, new DateTime(2026, 12, 23), new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc),
+                scopedExternalProfiles: new[] { profileA });
+            var lovedOut = toolSession.Execute("get_user_watch_history", "{\"category\":\"douban_loved\"}");
+            Assert.Contains("一一", lovedOut);
+            Assert.Contains("镜头克制 余韵很长 极爱", lovedOut);
+            var wishOut = toolSession.Execute("get_user_watch_history", "{\"category\":\"douban_wish\",\"genre\":\"剧情\"}");
+            Assert.Contains("牯岭街少年杀人事件", wishOut);
+            var dislikedOut = toolSession.Execute("get_user_watch_history", "{\"category\":\"douban_disliked\"}");
+            Assert.Contains("某烂片", dislikedOut);
+
+            var emptyScopeTools = new LlmLibraryToolSession(
+                new[] { cand1 }, new[] { cand1 }, new[] { cand1 }, new List<UserInteraction>(),
+                Array.Empty<string>(), null, new DateTime(2026, 12, 23), new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc),
+                scopedExternalProfiles: new[] { profileA });
+            Assert.Contains("\"count\":0", emptyScopeTools.Execute("get_user_watch_history", "{\"category\":\"douban_loved\"}"));
+
+            // 5. SmartRecommender peer Douban high-star endorsement (boosts clean 2-peer 4.5★; suppresses if self or peer gave 1★!)
+            var peerInteractions = new List<UserInteraction>
+            {
+                new UserInteraction { UserId = "u2", ItemInternalId = 1, IsExternalWatched = true, ExternalRating = 5 },
+                new UserInteraction { UserId = "u3", ItemInternalId = 1, IsExternalWatched = true, ExternalRating = 4 },
+                new UserInteraction { UserId = "u2", ItemInternalId = 2, IsExternalWatched = true, ExternalRating = 5 },
+                new UserInteraction { UserId = "uA", ItemInternalId = 2, IsExternalWatched = false, ExternalRating = 1 }, // self disliked!
+            };
+            var picked = SmartRecommender.SelectSmartTaste(
+                new PickRule { Name = "r", MediaTypes = "Movie", Count = 2, ProfileUserId = "uA", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 },
+                new[] { cand1, cand2 }, new[] { cand1, cand2 }, peerInteractions, null, 2, 0,
+                new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc), new Random(3), null, new DateTime(2026, 12, 23));
+            Assert.Contains(picked.First(x => x.InternalId == 1).SignalHits, h => h.Code == "peer_douban_high_star");
+            Assert.DoesNotContain(picked.First(x => x.InternalId == 2).SignalHits, h => h.Code == "peer_douban_high_star");
+        }
     }
 }

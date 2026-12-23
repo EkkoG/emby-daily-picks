@@ -52,6 +52,19 @@ namespace Emby.DailyPicks.Engine
         public string LastCountedSlateDate { get; set; } = string.Empty;
     }
 
+    public class ExternalTasteSample
+    {
+        public string Title { get; set; } = string.Empty;
+        public string Year { get; set; } = string.Empty;
+        public string MediaType { get; set; } = "Movie";
+        public int Rating { get; set; } // 1..5 stars
+        public double PublicRating { get; set; } // 0..10 Douban public score
+        public string Comment { get; set; } = string.Empty;
+        public List<string> Tags { get; set; } = new List<string>();
+        public List<string> Genres { get; set; } = new List<string>();
+        public bool IsInLibrary { get; set; }
+    }
+
     public class ExternalUserProfileData
     {
         public Dictionary<string, double> PositiveFeatures { get; set; } =
@@ -60,6 +73,9 @@ namespace Emby.DailyPicks.Engine
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         public int PositiveSampleCount { get; set; }
         public int NegativeSampleCount { get; set; }
+        public List<ExternalTasteSample> LovedExamples { get; set; } = new List<ExternalTasteSample>();
+        public List<ExternalTasteSample> DislikedExamples { get; set; } = new List<ExternalTasteSample>();
+        public List<ExternalTasteSample> WishExamples { get; set; } = new List<ExternalTasteSample>();
     }
 
     public class ExternalContextInfo

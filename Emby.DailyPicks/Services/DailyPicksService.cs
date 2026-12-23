@@ -905,14 +905,15 @@ namespace Emby.DailyPicks.Services
                     var recentFinished = rule.EnableRichDimensions
                         ? ExtractRecentFinished(rule, profileContext, interactions, nowUtc)
                         : null;
-                    var fallbackUserPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext, compactForTools: false);
+                    var scopedUsers = ResolveRuleScopedUserIds(rule);
+                    var scopedExtProfiles = ResolveScopedExternalProfiles(externalContext, scopedUsers);
+                    var fallbackUserPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext, compactForTools: false, scopedUserIds: scopedUsers);
 
                     LlmLibraryToolSession toolSession = null;
                     LlmCallResult llmResp;
                     if (llmSettings.EnableTools)
                     {
-                        var toolUserPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext, compactForTools: true);
-                        var scopedUsers = ResolveRuleScopedUserIds(rule);
+                        var toolUserPrompt = LlmCurator.BuildUserPrompt(rule, selection.Selected, tasteSeeds, todayLocal, targetCount, recentFinished, externalContext, compactForTools: true, scopedUserIds: scopedUsers);
                         toolSession = new LlmLibraryToolSession(
                             selection.EligiblePool,
                             selection.Selected,
@@ -924,7 +925,8 @@ namespace Emby.DailyPicks.Services
                             nowUtc,
                             sharedCorpus: sharedCorpus,
                             itemEmbeddings: externalContext?.ItemEmbeddings,
-                            discoveryBoostTag: externalContext?.DiscoveryBoostTag);
+                            discoveryBoostTag: externalContext?.DiscoveryBoostTag,
+                            scopedExternalProfiles: scopedExtProfiles);
                         llmResp = await LlmClient.CompleteWithToolsAsync(
                             llmSettings,
                             LlmCurator.SystemPromptWithTools,
@@ -2430,25 +2432,28 @@ namespace Emby.DailyPicks.Services
                                     var userRecent = rule.EnableRichDimensions
                                         ? ExtractRecentFinished(capturedUid, profileContext, interactions, nowUtc)
                                         : null;
-                                    var fallbackPrompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext, compactForTools: false);
+                                    var singleScope = new[] { capturedUid };
+                                    var userExtProfiles = ResolveScopedExternalProfiles(externalContext, singleScope);
+                                    var fallbackPrompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext, compactForTools: false, scopedUserIds: singleScope);
 
                                     LlmLibraryToolSession userToolSession = null;
                                     LlmCallResult llmResp;
                                     if (llmSettings.EnableTools)
                                     {
-                                        var toolPrompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext, compactForTools: true);
+                                        var toolPrompt = LlmCurator.BuildUserPrompt(rule, finalItems, userSeeds, todayLocal, targetCount, userRecent, externalContext, compactForTools: true, scopedUserIds: singleScope);
                                         userToolSession = new LlmLibraryToolSession(
                                             sel.EligiblePool,
                                             finalItems,
                                             profileContext,
                                             interactions,
-                                            new[] { capturedUid },
+                                            singleScope,
                                             prevHist,
                                             todayLocal,
                                             nowUtc,
                                             sharedCorpus: sharedCorpus,
                                             itemEmbeddings: externalContext?.ItemEmbeddings,
-                                            discoveryBoostTag: externalContext?.DiscoveryBoostTag);
+                                            discoveryBoostTag: externalContext?.DiscoveryBoostTag,
+                                            scopedExternalProfiles: userExtProfiles);
                                         llmResp = await LlmClient.CompleteWithToolsAsync(
                                             llmSettings,
                                             LlmCurator.SystemPromptWithTools,
@@ -2671,7 +2676,12 @@ namespace Emby.DailyPicks.Services
                 mappedEmbyUids.Add(embyUid);
                 var (matched, offLibProfile) = DoubanSyncStore.MatchAndBuildProfile(ucache, libraryItems);
 
-                if (offLibProfile != null && (offLibProfile.PositiveSampleCount > 0 || offLibProfile.NegativeSampleCount > 0))
+                if (offLibProfile != null &&
+                    (offLibProfile.PositiveSampleCount > 0 ||
+                     offLibProfile.NegativeSampleCount > 0 ||
+                     offLibProfile.LovedExamples.Count > 0 ||
+                     offLibProfile.DislikedExamples.Count > 0 ||
+                     offLibProfile.WishExamples.Count > 0))
                 {
                     externalContext.ExternalUserProfiles[embyUid] = offLibProfile;
                 }
@@ -2766,6 +2776,29 @@ namespace Emby.DailyPicks.Services
             }
 
             return mappedEmbyUids;
+        }
+
+        private static List<ExternalUserProfileData> ResolveScopedExternalProfiles(
+            ExternalContextInfo externalContext,
+            IReadOnlyCollection<string> scopedUserIds)
+        {
+            var list = new List<ExternalUserProfileData>();
+            // Collective BoxSet (scopedUserIds == null) does NOT pull individual personal external profiles
+            if (scopedUserIds == null) return list;
+            var map = externalContext?.ExternalUserProfiles;
+            if (map == null || map.Count == 0) return list;
+
+            var seenUids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var uid in scopedUserIds)
+            {
+                var norm = NormalizeUserId(uid);
+                if (!string.IsNullOrEmpty(norm) && seenUids.Add(norm) && map.TryGetValue(norm, out var p) && p != null)
+                {
+                    list.Add(p);
+                }
+            }
+
+            return list;
         }
 
         private int GetSeriesMaxSeasonNumber(long seriesId, Dictionary<long, int> cache)
