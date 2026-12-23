@@ -1866,5 +1866,194 @@ namespace Emby.DailyPicks.Tests
             Assert.Single(respAttempts);
             Assert.Equal("responses", respAttempts[0].Mode);
         }
+
+        [Fact]
+        public void DoubanSyncStore_NormalizeId_ParseInterest_StrictMatch_AndOffLibraryProfile()
+        {
+            // 1. URL & ID normalization + security rejection + season parser edge cases
+            Assert.Equal("alice_db", DoubanSyncStore.NormalizeDoubanId("alice_db"));
+            Assert.Equal("10000001", DoubanSyncStore.NormalizeDoubanId("https://www.douban.com/people/10000001/"));
+            Assert.Equal("alice_db", DoubanSyncStore.NormalizeDoubanId("https://m.douban.com/people/alice_db/statuses"));
+            Assert.Equal(string.Empty, DoubanSyncStore.NormalizeDoubanId("../etc/passwd"));
+            Assert.Equal(string.Empty, DoubanSyncStore.NormalizeDoubanId("people"));
+            Assert.Equal(("权力的游戏", 21), DoubanSyncStore.ParseSeasonFromTitle("权力的游戏 第二十一季"));
+            Assert.Equal(("第0季测试 第0季", (int?)null), DoubanSyncStore.ParseSeasonFromTitle("第0季测试 第0季"));
+            Assert.Equal(("Boys2", (int?)null), DoubanSyncStore.ParseSeasonFromTitle("Boys2"));
+            Assert.Equal(("iOS17", (int?)null), DoubanSyncStore.ParseSeasonFromTitle("iOS17"));
+            Assert.Equal(("黑镜", 2), DoubanSyncStore.ParseSeasonFromTitle("黑镜 S02"));
+
+            // 2. Rexxar interest JSON parsing
+            var rawJson = "{\"create_time\":\"2026-12-20 20:00:00\",\"rating\":{\"value\":5},\"subject\":{\"id\":\"1291831\",\"title\":\"灿烂人生\",\"type\":\"movie\",\"year\":\"2003\",\"genres\":[\"剧情\",\"家庭\"],\"card_subtitle\":\"2003 / 意大利 / 剧情 家庭\",\"directors\":[{\"name\":\"马可·图利奥·吉奥达纳\"}],\"actors\":[{\"name\":\"路易吉·洛·卡肖\"}]}}";
+            var parsed = DoubanSyncStore.ParseInterestEntry(LlmCurator.MiniJson.Parse(rawJson) as Dictionary<string, object>, "done");
+            Assert.NotNull(parsed);
+            Assert.Equal("1291831", parsed.SubjectId);
+            Assert.Equal(5, parsed.Rating);
+            Assert.Contains("剧情", parsed.Genres);
+            Assert.Contains("马可·图利奥·吉奥达纳", parsed.Directors);
+
+            // 3. Strict matching: movie ±1y matches, cross-type Movie vs TV rejected, off-library feeds profile
+            var cache = new DoubanUserCache
+            {
+                DoubanId = "alice_db",
+                DoneItems = new List<DoubanInterestItem>
+                {
+                    new DoubanInterestItem { SubjectId = "1", Title = "消失的她", Year = "2022", Type = "movie", Status = "done", Rating = 4 },
+                    new DoubanInterestItem { SubjectId = "2", Title = "长安的荔枝", Year = "2025", Type = "movie", Status = "done", Rating = 5 }, // Emby has TV, must NOT match
+                    new DoubanInterestItem { SubjectId = "3", Title = "权力的游戏 第三季", Year = "2013", Type = "tv", Status = "done", Rating = 5 },
+                    new DoubanInterestItem { SubjectId = "4", Title = "库外高分科幻", Year = "2020", Type = "movie", Status = "done", Rating = 5, Genres = new List<string> { "科幻" }, Directors = new List<string> { "诺兰" }, Region = "欧美" },
+                    new DoubanInterestItem { SubjectId = "5", Title = "库外烂片恐怖", Year = "2021", Type = "movie", Status = "done", Rating = 1, Genres = new List<string> { "恐怖" } },
+                },
+            };
+
+            var library = new List<CandidateItem>
+            {
+                new CandidateItem { InternalId = 101, Name = "消失的她", MediaType = "Movie", ProductionYear = 2023 },
+                new CandidateItem { InternalId = 102, Name = "长安的荔枝", MediaType = "Series", ProductionYear = 2025 },
+                new CandidateItem { InternalId = 103, Name = "权力的游戏", MediaType = "Series", ProductionYear = 2011 },
+            };
+
+            var (matched, offLib) = DoubanSyncStore.MatchAndBuildProfile(cache, library);
+            Assert.Equal(2, matched.Count);
+            Assert.Contains(matched, m => m.CandidateInternalId == 101 && m.TargetSeasonNumber == null);
+            Assert.Contains(matched, m => m.CandidateInternalId == 103 && m.TargetSeasonNumber == 3);
+            Assert.DoesNotContain(matched, m => m.CandidateInternalId == 102);
+
+            Assert.True(offLib.PositiveFeatures.TryGetValue("g:科幻", out var sciW) && sciW > 0);
+            Assert.True(offLib.PositiveFeatures.TryGetValue("p:诺兰", out var nolW) && nolW > 0);
+            Assert.True(offLib.NegativeFeatures.TryGetValue("g:恐怖", out var horW) && horW > 0);
+        }
+
+        [Fact]
+        public void SmartRecommender_DoubanOffLibraryColdStart_LowStarAvoid_AndPersonalWishIsolation()
+        {
+            var now = new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc);
+            var sciFi = new CandidateItem { InternalId = 1, Name = "星际漫游", MediaType = "Movie", ProductionYear = 2020, CommunityRating = 8.0, VoteCount = 5000, Genres = new List<string> { "科幻" }, People = new List<string> { "克里斯托弗·诺兰" } };
+            var horror = new CandidateItem { InternalId = 2, Name = "深夜惊魂", MediaType = "Movie", ProductionYear = 2020, CommunityRating = 8.0, VoteCount = 5000, Genres = new List<string> { "恐怖" }, People = new List<string> { "温子仁" } };
+            var wishPick = new CandidateItem { InternalId = 3, Name = "心愿清单片", MediaType = "Movie", ProductionYear = 2020, CommunityRating = 7.9, VoteCount = 5000, Genres = new List<string> { "剧情" }, People = new List<string> { "导演丙" } };
+            var pool = new List<CandidateItem> { sciFi, horror, wishPick };
+
+            var extCtx = new ExternalContextInfo
+            {
+                ExternalUserProfiles = new Dictionary<string, ExternalUserProfileData>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["u1"] = new ExternalUserProfileData
+                    {
+                        PositiveSampleCount = 20,
+                        NegativeSampleCount = 5,
+                        PositiveFeatures = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["g:科幻"] = 10.0, ["p:克里斯托弗·诺兰"] = 8.0 },
+                        NegativeFeatures = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["g:恐怖"] = 10.0 },
+                    },
+                },
+                UserWishItemIds = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["u1"] = new HashSet<long> { 3L },
+                },
+            };
+
+            // Cold-start u1 (0 Emby interactions): prefers sciFi + wishPick over 1-star horror, and wishPick gets douban_wish_ready
+            var ruleU1 = new PickRule { Name = "u1", MediaTypes = "Movie", Count = 2, ProfileUserId = "u1", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
+            var picksU1 = SmartRecommender.SelectSmartTaste(ruleU1, pool, pool, new List<UserInteraction>(), null, 2, 0, now, new Random(42), extCtx, now.Date);
+            Assert.DoesNotContain(picksU1, p => p.InternalId == 2);
+            var pickedWishU1 = picksU1.FirstOrDefault(p => p.InternalId == 3);
+            Assert.NotNull(pickedWishU1);
+            Assert.Contains(pickedWishU1.SignalHits, h => h.Code == "douban_wish_ready");
+
+            // User u2 must NOT receive u1's personal douban_wish_ready signal
+            var ruleU2 = new PickRule { Name = "u2", MediaTypes = "Movie", Count = 3, ProfileUserId = "u2", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
+            var picksU2 = SmartRecommender.SelectSmartTaste(ruleU2, pool, pool, new List<UserInteraction>(), null, 3, 0, now, new Random(42), extCtx, now.Date);
+            var item3ForU2 = picksU2.First(p => p.InternalId == 3);
+            Assert.DoesNotContain(item3ForU2.SignalHits, h => h.Code == "douban_wish_ready");
+        }
+
+        [Fact]
+        public void DailyPicksService_ActiveImpressions_IgnoresIdleUser_AndAppliesGentleCappedPenalty()
+        {
+            var today = new DateTime(2026, 12, 23);
+            var prevDateStr = "2026-12-20";
+            var itemA = new CandidateItem { InternalId = 10, Name = "片A", DedupKey = "Movie:Tmdb:10", MediaType = "Movie", ProductionYear = 2022, CommunityRating = 8.0, VoteCount = 3000, Genres = new List<string> { "剧情" } };
+            var itemB = new CandidateItem { InternalId = 11, Name = "片B", DedupKey = "Movie:Tmdb:11", MediaType = "Movie", ProductionYear = 2022, CommunityRating = 8.0, VoteCount = 3000, Genres = new List<string> { "剧情" } };
+            var cands = new List<CandidateItem> { itemA, itemB };
+
+            // Case 1: Busy user u1 had NO Emby activity after prevDateStr (last active Dec 10) -> ActiveCount MUST remain 0
+            var idleIndex = new DailyPicksService.ActivityPlaybackIndex();
+            idleIndex.RecordUserActive("u1", new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc));
+            var afterIdle = DailyPicksService.UpdateActiveImpressions(null, new List<long> { 10L }, prevDateStr, cands, null, idleIndex, new[] { "u1" }, today);
+            Assert.Empty(afterIdle);
+
+            // Case 2: Active user u1 opened Emby on Dec 22 -> ActiveCount increments once, idempotent on same prevDateStr
+            var activeIndex = new DailyPicksService.ActivityPlaybackIndex();
+            activeIndex.RecordUserActive("u1", new DateTime(2026, 12, 22, 12, 0, 0, DateTimeKind.Utc));
+            var imp1 = DailyPicksService.UpdateActiveImpressions(null, new List<long> { 10L }, prevDateStr, cands, null, activeIndex, new[] { "u1" }, today);
+            Assert.Equal(1, imp1["Movie:Tmdb:10"].ActiveCount);
+            var imp1Repeat = DailyPicksService.UpdateActiveImpressions(imp1, new List<long> { 10L }, prevDateStr, cands, null, activeIndex, new[] { "u1" }, today);
+            Assert.Equal(1, imp1Repeat["Movie:Tmdb:10"].ActiveCount);
+
+            // Case 3: Threshold >= 3 required; below 3 produces empty penalty map
+            Assert.Empty(DailyPicksService.BuildActiveImpressionCounts(imp1, today));
+
+            // Case 4: >= 3 active exposures gently breaks tie in favor of fresh itemB
+            imp1["Movie:Tmdb:10"].ActiveCount = 4;
+            var counts = DailyPicksService.BuildActiveImpressionCounts(imp1, today);
+            Assert.Equal(4, counts["Movie:Tmdb:10"]);
+
+            var rule = new PickRule { Name = "r", MediaTypes = "Movie", Count = 1, ProfileUserId = "u1", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
+            var extCtx = new ExternalContextInfo { ActiveImpressionCounts = counts };
+            var picked = SmartRecommender.SelectSmartTaste(rule, cands, cands, new List<UserInteraction>(), null, 1, 0, today, new Random(7), extCtx, today);
+            Assert.Single(picked);
+            Assert.Equal(11L, picked[0].InternalId);
+        }
+
+        [Fact]
+        public void SmartRecommender_EpisodicWeekday_ChineseAudio_AndPeerRecentFavSignals()
+        {
+            // Wednesday non-holiday (weekday -> !PreferLongRuntime)
+            var wednesday = new DateTime(2026, 11, 18, 12, 0, 0, DateTimeKind.Utc);
+            Assert.True(DailyPicksService.DetectEpisodicSeries(new List<string> { "喜剧" }, null, null, 22));
+            Assert.False(DailyPicksService.DetectEpisodicSeries(new List<string> { "犯罪", "剧情" }, null, new List<string> { "stalker" }, 55));
+
+            var sitcom = new CandidateItem { InternalId = 1, Name = "下饭情景剧", MediaType = "Series", ProductionYear = 2022, CommunityRating = 8.2, VoteCount = 3000, Genres = new List<string> { "喜剧" }, IsEpisodicSeries = true };
+            var dubMovie = new CandidateItem { InternalId = 2, Name = "国配动画", MediaType = "Movie", ProductionYear = 2022, CommunityRating = 8.0, VoteCount = 3000, Genres = new List<string> { "动画" }, HasChineseAudio = true };
+            var peerFavMovie = new CandidateItem { InternalId = 3, Name = "友邻刚红心", MediaType = "Movie", ProductionYear = 2022, CommunityRating = 8.0, VoteCount = 3000, Genres = new List<string> { "悬疑" } };
+            var pool = new List<CandidateItem> { sitcom, dubMovie, peerFavMovie };
+
+            var interactions = new List<UserInteraction>
+            {
+                // Real Emby playback + Douban 5-star rating must STILL emit peer_recent_fav (regression guard for P0-1)
+                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, ExternalRating = 5, LastPlayedDateUtc = wednesday.AddDays(-2) },
+            };
+
+            // Couple Mode must exclude IsExternalWatched items from EligiblePool (regression guard for P1-6)
+            var coupleSel = SelectionEngine.SelectDailyItems(
+                new PickRule { Name = "双人", MediaTypes = "Movie", Count = 2, CoupleUserIds = "u1,u2", SelectionMode = "SmartTaste" },
+                new List<CandidateItem> { dubMovie, peerFavMovie },
+                null,
+                wednesday.Date,
+                forceRotate: true,
+                interactions: new List<UserInteraction>
+                {
+                    new UserInteraction { UserId = "u1", ItemInternalId = 2, Played = false, IsExternalWatched = true, ExternalRating = 4 },
+                },
+                profileContextItems: new List<CandidateItem> { dubMovie, peerFavMovie },
+                nowUtcOverride: wednesday);
+            Assert.DoesNotContain(coupleSel.EligiblePool, c => c.InternalId == 2);
+
+            var rule = new PickRule
+            {
+                Name = "综合",
+                MediaTypes = "Both",
+                Count = 3,
+                ProfileUserId = "u1",
+                SelectionMode = "SmartTaste",
+                EnableRichDimensions = true,
+                PreferChineseAudio = true,
+                MovieRatioPercent = 0,
+                ExplorationPercent = 0,
+            };
+
+            var picked = SmartRecommender.SelectSmartTaste(rule, pool, pool, interactions, null, 3, 0, wednesday, new Random(1), null, wednesday.Date);
+            Assert.Contains(picked.First(x => x.InternalId == 1).SignalHits, h => h.Code == "episodic_weekday");
+            Assert.Contains(picked.First(x => x.InternalId == 2).SignalHits, h => h.Code == "chinese_audio");
+            Assert.Contains(picked.First(x => x.InternalId == 3).SignalHits, h => h.Code == "peer_recent_fav");
+        }
     }
 }

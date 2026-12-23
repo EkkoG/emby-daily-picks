@@ -109,11 +109,12 @@ namespace Emby.DailyPicks.Services
         private static readonly Regex TitleNoiseRe =
             new Regex(@"[\s\p{P}\p{S}]+", RegexOptions.Compiled);
 
-        private sealed class ActivityPlaybackIndex
+        internal sealed class ActivityPlaybackIndex
         {
             public DateTime WindowStartUtc { get; set; }
             public Dictionary<string, HashSet<string>> TitlesByUserId { get; } = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, HashSet<long>> ItemIdsByUserId { get; } = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, DateTime> LatestActiveUtcByUserId { get; } = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
             public bool HasRealPlayback(string uidStr, long itemInternalId, string name, string originalTitle)
             {
@@ -125,6 +126,15 @@ namespace Emby.DailyPicks.Services
                 if (!string.IsNullOrEmpty(n2) && titles.Contains(n2)) return true;
                 return false;
             }
+
+            public void RecordUserActive(string uidStr, DateTime utc)
+            {
+                if (string.IsNullOrEmpty(uidStr)) return;
+                if (!LatestActiveUtcByUserId.TryGetValue(uidStr, out var prev) || utc > prev)
+                {
+                    LatestActiveUtcByUserId[uidStr] = utc;
+                }
+            }
         }
 
         private sealed class BatchRunCache
@@ -134,6 +144,10 @@ namespace Emby.DailyPicks.Services
             public Dictionary<long, int> SeriesEpisodeCountById = new Dictionary<long, int>();
             public bool ActivityPlaybackLoaded;
             public ActivityPlaybackIndex ActivityPlayback;
+            public bool DoubanLoaded;
+            public DoubanCacheDocument DoubanCache;
+            public HashSet<string> DoubanSyncedKeysThisRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<long, int> SeriesMaxSeasonNumberById = new Dictionary<long, int>();
         }
 
         private readonly ILibraryManager _libraryManager;
@@ -247,6 +261,17 @@ namespace Emby.DailyPicks.Services
                             var entryUtc = entry.Date.UtcDateTime;
                             if (!oldestSeenUtc.HasValue || entryUtc < oldestSeenUtc.Value) oldestSeenUtc = entryUtc;
 
+                            // Track user active timestamp (login/auth/playback) for gentle active-day impression decay
+                            if (!string.IsNullOrWhiteSpace(entry.UserId))
+                            {
+                                var rawActiveUid = entry.UserId.Trim();
+                                if (uidByInternalId.TryGetValue(rawActiveUid, out var activeUid) ||
+                                    uidByInternalId.TryGetValue(NormalizeUserId(rawActiveUid), out activeUid))
+                                {
+                                    index.RecordUserActive(activeUid, entryUtc);
+                                }
+                            }
+
                             if (!IsPlaybackActivityType(entry.Type))
                             {
                                 continue;
@@ -269,6 +294,7 @@ namespace Emby.DailyPicks.Services
                                 uidByName.TryGetValue(parsedUser, out uidStr);
                             }
                             if (string.IsNullOrEmpty(uidStr)) continue;
+                            index.RecordUserActive(uidStr, entryUtc);
 
                             if (!string.IsNullOrWhiteSpace(entry.ItemId) &&
                                 long.TryParse(entry.ItemId.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedItemId) &&
@@ -476,6 +502,13 @@ namespace Emby.DailyPicks.Services
         {
             var settings = overrideSettings ?? Plugin.Instance?.Configuration?.External;
             return await ExternalSignalsClient.TestAsync(settings, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<DoubanVerifyResult> VerifyDoubanUserAsync(
+            string rawDoubanId,
+            CancellationToken cancellationToken)
+        {
+            return await DoubanSyncStore.VerifyUserAsync(rawDoubanId, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<LlmCallResult> TestLlmAsync(LlmSettings overrideSettings, CancellationToken cancellationToken)
@@ -755,6 +788,54 @@ namespace Emby.DailyPicks.Services
                 externalContext.DiscoveryBoostTag = discoveryBoostTag;
             }
 
+            // Built-in optional Douban data source (1-5 star ratings, off-library taste, wishlist, watched dedup)
+            HashSet<string> doubanMappedUserIds = null;
+            if ((isSmart || wantLlm || wantPerUser) &&
+                config.External != null &&
+                config.External.DoubanEnabled &&
+                config.External.DoubanUsers != null &&
+                config.External.DoubanUsers.Count > 0)
+            {
+                if (externalContext == null) externalContext = new ExternalContextInfo();
+                doubanMappedUserIds = await ApplyDoubanSignalsAsync(
+                    config.External,
+                    profileContext ?? candidates,
+                    interactions,
+                    externalContext,
+                    nowUtc,
+                    batchCache,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            // For global rules with ExcludePlayedForUserId set, also exclude Douban-watched items for that user (without mutating shared candidates!)
+            if (!string.IsNullOrWhiteSpace(rule.ExcludePlayedForUserId) && interactions != null && interactions.Count > 0)
+            {
+                var exclUid = NormalizeUserId(rule.ExcludePlayedForUserId);
+                var extWatchedForExcl = new HashSet<long>(
+                    interactions
+                        .Where(x => x != null && x.IsExternalWatched && string.Equals(NormalizeUserId(x.UserId), exclUid, StringComparison.OrdinalIgnoreCase))
+                        .Select(x => x.ItemInternalId));
+                if (extWatchedForExcl.Count > 0)
+                {
+                    globalCandidates = globalCandidates.Where(c => !extWatchedForExcl.Contains(c.InternalId)).ToList();
+                }
+            }
+
+            // Update gentle active-day impression ledger for the shared/global slate (only counts if user(s) actually opened Emby!)
+            var globalImpressions = UpdateActiveImpressions(
+                prevHistory?.Impressions,
+                prevHistory?.TodayItemIds,
+                prevHistory?.LastDate,
+                profileContext ?? candidates,
+                interactions,
+                batchCache?.ActivityPlayback,
+                ResolveRuleScopedUserIds(rule),
+                todayLocal);
+            var globalImpCounts = BuildActiveImpressionCounts(globalImpressions, todayLocal);
+            var globalExternalContext = externalContext != null
+                ? externalContext.ShallowCloneForScope(globalImpCounts)
+                : (globalImpCounts.Count > 0 ? new ExternalContextInfo { ActiveImpressionCounts = globalImpCounts } : null);
+
             if (rule.EnableRichDimensions && (isSmart || wantLlm || wantPerUser))
             {
                 // Never mutate ProfileUserId catch-up annotations onto shared candidates (prevents cross-user leak into per-user slates!)
@@ -764,7 +845,7 @@ namespace Emby.DailyPicks.Services
                     seriesCatchupByUser.TryGetValue(singleProfileUid, out var singleCatchups) &&
                     singleCatchups.Count > 0)
                 {
-                    globalCandidates = candidates.Select(c =>
+                    globalCandidates = globalCandidates.Select(c =>
                     {
                         var clone = c.ShallowCloneForScoring();
                         if (singleCatchups.TryGetValue(c.InternalId, out var cu))
@@ -805,7 +886,7 @@ namespace Emby.DailyPicks.Services
                 customSeed: null,
                 profileContextItems: profileContext,
                 interactions: interactions,
-                externalContext: externalContext,
+                externalContext: globalExternalContext,
                 nowUtcOverride: nowUtc,
                 sharedCorpus: sharedCorpus);
 
@@ -923,6 +1004,7 @@ namespace Emby.DailyPicks.Services
                 }
 
                 var finalHistory = RebuildHistoryForFinalSelection(prevHistory, finalSelected, todayLocal, nowUtc, rule.CooldownDays, fingerprint);
+                finalHistory.Impressions = globalImpressions;
                 finalHistory.LastTheme = theme;
                 finalHistory.LastEditorial = editorial;
                 finalHistory.ManagedOverviewWritten = !string.IsNullOrWhiteSpace(boxSetOverview);
@@ -934,22 +1016,25 @@ namespace Emby.DailyPicks.Services
                 selection.UpdatedHistory.TodayItemIds = finalSelected.Select(x => x.InternalId).ToList();
             }
 
+            selection.UpdatedHistory.Impressions = globalImpressions;
             selection.UpdatedHistory.ConfigFingerprint = fingerprint;
             var selectedIds = finalSelected.Select(x => x.InternalId).ToArray();
 
             // Compute zero-pollution per-user personalized slates (reusing sharedCorpus!)
             var perUserCount = 0;
             var perUserLlmCount = 0;
-            if (wantPerUser && interactions != null && interactions.Count > 0)
+            if (wantPerUser && ((interactions != null && interactions.Count > 0) || (doubanMappedUserIds != null && doubanMappedUserIds.Count > 0)))
             {
                 var updatedUserPicks = await ComputePerUserSlatesAsync(
                     rule,
                     fingerprint,
                     candidates,
                     profileContext,
-                    interactions,
+                    interactions ?? new List<UserInteraction>(),
                     seriesCatchupByUser,
                     externalContext,
+                    doubanMappedUserIds,
+                    batchCache?.ActivityPlayback,
                     sharedCorpus,
                     prevHistory?.UserPicks,
                     todayLocal,
@@ -1166,7 +1251,7 @@ namespace Emby.DailyPicks.Services
                 var playedSeriesIds = new HashSet<long>();
                 var multiEpSeriesForUser = new HashSet<long>();
 
-                Dictionary<long, (int Count, DateTime? LastPlayedUtc)> epProgressBySeries = null;
+                Dictionary<long, (int Count, DateTime? FirstPlayedUtc, DateTime? LastPlayedUtc)> epProgressBySeries = null;
                 if (shouldScanEpisodesForUser(uidStr))
                 {
                     epProgressBySeries = CollectUserEpisodeProgress(u, parentIds);
@@ -1218,6 +1303,22 @@ namespace Emby.DailyPicks.Services
                             && lastPlayedUtc.Value >= playbackIndex.WindowStartUtc
                             && !playbackIndex.HasRealPlayback(uidStr, it.InternalId, it.Name, it.OriginalTitle);
 
+                        var bingeMult = 1.0;
+                        if (isSeriesItem && !isManualMarked && epProgressBySeries != null &&
+                            epProgressBySeries.TryGetValue(it.InternalId, out var epStat) &&
+                            epStat.Count >= 4 && epStat.FirstPlayedUtc.HasValue && epStat.LastPlayedUtc.HasValue)
+                        {
+                            var spanMinutes = (epStat.LastPlayedUtc.Value - epStat.FirstPlayedUtc.Value).TotalMinutes;
+                            if (spanMinutes >= 30.0)
+                            {
+                                var spanDays = Math.Max(1.0, spanMinutes / 1440.0);
+                                var epsPerDay = epStat.Count / spanDays;
+                                var isEndedSeries = it is Series serObj && serObj.Status == SeriesStatus.Ended;
+                                if (epsPerDay >= 2.0) bingeMult = 1.35;
+                                else if (isEndedSeries && spanDays >= 90.0 && epsPerDay < 0.12) bingeMult = 0.80;
+                            }
+                        }
+
                         interactions.Add(new UserInteraction
                         {
                             UserId = uidStr,
@@ -1227,6 +1328,7 @@ namespace Emby.DailyPicks.Services
                             PlayCount = ud.PlayCount,
                             IsAbandoned = isAbandoned,
                             IsManualMarked = isManualMarked,
+                            BingeSpeedMultiplier = bingeMult,
                             LastPlayedDateUtc = lastPlayedUtc,
                         });
 
@@ -1258,7 +1360,7 @@ namespace Emby.DailyPicks.Services
                     foreach (var kv in epProgressBySeries)
                     {
                         var sid = kv.Key;
-                        var (epCount, lastEpUtc) = kv.Value;
+                        var (epCount, _, lastEpUtc) = kv.Value;
                         if (epCount < 3 || playedSeriesIds.Contains(sid) || !contextById.TryGetValue(sid, out var seriesCand)) continue;
                         if (!lastEpUtc.HasValue) continue;
 
@@ -1305,9 +1407,9 @@ namespace Emby.DailyPicks.Services
             return (interactions, contextById.Values.ToList(), seriesCatchupByUser);
         }
 
-        private Dictionary<long, (int Count, DateTime? LastPlayedUtc)> CollectUserEpisodeProgress(User user, long[] parentIds)
+        private Dictionary<long, (int Count, DateTime? FirstPlayedUtc, DateTime? LastPlayedUtc)> CollectUserEpisodeProgress(User user, long[] parentIds)
         {
-            var progress = new Dictionary<long, (int Count, DateTime? LastPlayedUtc)>();
+            var progress = new Dictionary<long, (int Count, DateTime? FirstPlayedUtc, DateTime? LastPlayedUtc)>();
             try
             {
                 var q = new InternalItemsQuery
@@ -1328,13 +1430,19 @@ namespace Emby.DailyPicks.Services
                     var lp = ud?.LastPlayedDate?.UtcDateTime;
                     if (progress.TryGetValue(ep.SeriesId, out var prev))
                     {
+                        var first = prev.FirstPlayedUtc;
                         var latest = prev.LastPlayedUtc;
-                        if (lp.HasValue && (!latest.HasValue || lp.Value > latest.Value)) latest = lp;
-                        progress[ep.SeriesId] = (prev.Count + 1, latest);
+                        if (lp.HasValue)
+                        {
+                            if (!first.HasValue || lp.Value < first.Value) first = lp;
+                            if (!latest.HasValue || lp.Value > latest.Value) latest = lp;
+                        }
+
+                        progress[ep.SeriesId] = (prev.Count + 1, first, latest);
                     }
                     else
                     {
-                        progress[ep.SeriesId] = (1, lp);
+                        progress[ep.SeriesId] = (1, lp, lp);
                     }
                 }
             }
@@ -1526,7 +1634,7 @@ namespace Emby.DailyPicks.Services
         {
             var people = needPeople ? ExtractKeyPeople(item) : new List<string>();
             var studios = item.Studios != null
-                ? item.Studios.Where(s => !string.IsNullOrWhiteSpace(s)).Take(2).ToList()
+                ? item.Studios.Where(s => !string.IsNullOrWhiteSpace(s)).Take(3).ToList()
                 : new List<string>();
             var locations = item.ProductionLocations != null
                 ? item.ProductionLocations.Where(l => !string.IsNullOrWhiteSpace(l)).ToList()
@@ -1536,7 +1644,8 @@ namespace Emby.DailyPicks.Services
                 ? (int?)Math.Max(1, (int)Math.Round(item.RunTimeTicks.Value / 600_000_000.0))
                 : null;
 
-            var (specScore, specBadge, hasChineseSub, isForeignLang) = DetectMediaStreamSpec(item, tags, locations, probeMediaStreams);
+            var (specScore, specBadge, hasChineseSub, isForeignLang, hasChineseAudio, hasStyledSub, origLang) =
+                DetectMediaStreamSpec(item, tags, locations, probeMediaStreams);
 
             var mediaType = item.GetType().Name;
             var tmdbIdVal = string.Empty;
@@ -1568,6 +1677,11 @@ namespace Emby.DailyPicks.Services
                 seriesStatus = ser.Status.Value.ToString();
             }
 
+            var officialRating = (item.OfficialRating ?? string.Empty).Trim();
+            var keywords = localMeta?.Keywords ?? new List<string>();
+            var isEpisodic = string.Equals(mediaType, "Series", StringComparison.OrdinalIgnoreCase) &&
+                             DetectEpisodicSeries(genres, tags, keywords, runtimeMin);
+
             return new CandidateItem
             {
                 InternalId = item.InternalId,
@@ -1588,7 +1702,7 @@ namespace Emby.DailyPicks.Services
                 Tags = tags,
                 Studios = studios,
                 People = people,
-                TmdbKeywords = localMeta?.Keywords ?? new List<string>(),
+                TmdbKeywords = keywords,
                 FranchiseKey = !string.IsNullOrEmpty(localMeta?.CollectionId) ? ("tcol:" + localMeta.CollectionId) : string.Empty,
                 FranchiseName = localMeta?.CollectionName ?? string.Empty,
                 ProductionLocations = locations,
@@ -1600,6 +1714,12 @@ namespace Emby.DailyPicks.Services
                 QualitySpecScore = specScore,
                 QualityBadge = specBadge,
                 HasChineseSubtitle = hasChineseSub,
+                HasBilingualOrStyledSub = hasStyledSub,
+                HasChineseAudio = hasChineseAudio,
+                OriginalLanguage = origLang,
+                OfficialRating = officialRating,
+                IsMatureRating = IsMatureOfficialRating(officialRating),
+                IsEpisodicSeries = isEpisodic,
                 IsForeignLanguage = isForeignLang,
                 AnniversaryNote = CalendarContext.ComputeAnniversaryNote(premiereUtc, item.ProductionYear, todayLocal),
                 IsPlayed = isPlayed,
@@ -1629,10 +1749,10 @@ namespace Emby.DailyPicks.Services
         }
 
         /// <summary>
-        /// Reads real Emby MediaStreams (DOVI/HDR10+/HDR10, AV1/HEVC, TrueHD/Atmos, Chinese subtitle readiness)
-        /// with safe fallback to path/tag heuristics when streams are absent (e.g. Series containers or unprobed .strm).
+        /// Reads real Emby MediaStreams (DOVI/HDR10+/HDR10, AV1/HEVC, TrueHD/Atmos, Chinese audio/subtitles,
+        /// bilingual/ASS styled subtitles, and primary audio language) with safe fallback to path/tag heuristics.
         /// </summary>
-        private static (double Score, string Badge, bool HasChineseSub, bool IsForeignLang) DetectMediaStreamSpec(
+        private static (double Score, string Badge, bool HasChineseSub, bool IsForeignLang, bool HasChineseAudio, bool HasStyledSub, string OriginalLang) DetectMediaStreamSpec(
             BaseItem item,
             List<string> tags,
             List<string> locations,
@@ -1647,8 +1767,10 @@ namespace Emby.DailyPicks.Services
             var hasHdr = false;
             var hasAtmos = false;
             var hasChineseSub = false;
+            var hasStyledSub = false;
             var hasChineseAudio = false;
             var hasAnyAudio = false;
+            var origLang = string.Empty;
 
             if (probeMediaStreams && !(item is Series))
             {
@@ -1688,10 +1810,24 @@ namespace Emby.DailyPicks.Services
                                 }
 
                                 if (IsChineseLanguage(s.Language, s.DisplayLanguage, s.Title)) hasChineseAudio = true;
+                                if (string.IsNullOrEmpty(origLang))
+                                {
+                                    origLang = NormalizeAudioLanguage(s.Language, s.DisplayLanguage, s.Title);
+                                }
                             }
                             else if (s.Type == MediaStreamType.Subtitle)
                             {
-                                if (IsChineseLanguage(s.Language, s.DisplayLanguage, s.Title)) hasChineseSub = true;
+                                if (IsChineseLanguage(s.Language, s.DisplayLanguage, s.Title))
+                                {
+                                    hasChineseSub = true;
+                                    var subCodec = (s.Codec ?? string.Empty).ToLowerInvariant();
+                                    var subTitle = (s.DisplayTitle ?? s.Title ?? string.Empty).ToLowerInvariant();
+                                    if (subCodec == "ass" || subCodec == "ssa" ||
+                                        subTitle.Contains("双语") || subTitle.Contains("中英") || subTitle.Contains("特效"))
+                                    {
+                                        hasStyledSub = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1729,6 +1865,7 @@ namespace Emby.DailyPicks.Services
             {
                 score += 0.25;
                 hasChineseSub = true;
+                hasStyledSub = true;
                 badges.Add(tagSet.Contains("LTX-中字") ? "LTX-中字" : "精修字幕");
             }
             else if (path.Contains("-c.") || path.Contains("中字") || ChineseWordTokenRe.IsMatch(path))
@@ -1738,9 +1875,101 @@ namespace Emby.DailyPicks.Services
 
             var reg = CalendarContext.NormalizeRegion(locations);
             var isChineseOrigin = string.Equals(reg, "华语", StringComparison.Ordinal);
+            if (isChineseOrigin && !hasAnyAudio) hasChineseAudio = true;
+            if (string.IsNullOrEmpty(origLang))
+            {
+                origLang = InferLanguageFromRegion(reg, locations);
+            }
+
             var isForeignLang = hasAnyAudio && !hasChineseAudio && !isChineseOrigin;
 
-            return (Math.Min(1.0, score), string.Join("/", badges), hasChineseSub || hasChineseAudio || isChineseOrigin, isForeignLang);
+            return (Math.Min(1.0, score), string.Join("/", badges), hasChineseSub || hasChineseAudio || isChineseOrigin, isForeignLang, hasChineseAudio, hasStyledSub, origLang);
+        }
+
+        internal static bool IsMatureOfficialRating(string officialRating)
+        {
+            if (string.IsNullOrWhiteSpace(officialRating)) return false;
+            var r = officialRating.Trim().ToUpperInvariant();
+            return r == "R" || r == "NC-17" || r == "TV-MA" || r == "X" || r == "XXX" ||
+                   r == "18+" || r == "CAT III" || r == "III" || r == "三级" || r == "R18" || r == "R-18";
+        }
+
+        internal static bool DetectEpisodicSeries(List<string> genres, List<string> tags, List<string> keywords, int? episodeRuntimeMin)
+        {
+            var episodicMarkers = new[]
+            {
+                "情景喜剧", "单元剧", "脱口秀", "综艺", "真人秀", "纪录", "纪录片",
+                "sitcom", "anthology", "episodic", "talk show", "reality", "sketch", "documentary", "stand-up",
+            };
+            bool HasAnyMarker(IEnumerable<string> list)
+            {
+                if (list == null) return false;
+                foreach (var s in list)
+                {
+                    if (string.IsNullOrWhiteSpace(s)) continue;
+                    foreach (var m in episodicMarkers)
+                    {
+                        if (s.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                    }
+                }
+
+                return false;
+            }
+
+            if (HasAnyMarker(genres) || HasAnyMarker(tags) || HasAnyMarker(keywords)) return true;
+
+            // Short-episode comedy/animation (<= 32 min per episode) is typically light/episodic weekday fare
+            if (episodeRuntimeMin.HasValue && episodeRuntimeMin.Value <= 32 && genres != null)
+            {
+                if (genres.Any(g => !string.IsNullOrWhiteSpace(g) &&
+                    (g.IndexOf("喜剧", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     g.IndexOf("Comedy", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     g.IndexOf("动画", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     g.IndexOf("Animation", StringComparison.OrdinalIgnoreCase) >= 0)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string NormalizeAudioLanguage(string lang, string displayLang, string title)
+        {
+            var meta = $"{lang} {displayLang} {title}".ToLowerInvariant();
+            if (meta.Contains("cantonese") || meta.Contains("粤语") || meta.Contains("yue")) return "yue";
+            var l = (lang ?? string.Empty).Trim().ToLowerInvariant();
+            if (l == "zh" || l == "chi" || l == "zho" || l == "cmn" || meta.Contains("国语") || meta.Contains("中文")) return "zh";
+            if (l == "ja" || l == "jpn" || meta.Contains("japanese") || meta.Contains("日语")) return "ja";
+            if (l == "ko" || l == "kor" || meta.Contains("korean") || meta.Contains("韩语")) return "ko";
+            if (l == "en" || l == "eng" || meta.Contains("english")) return "en";
+            if (l == "fr" || l == "fre" || l == "fra") return "fr";
+            if (l == "es" || l == "spa") return "es";
+            if (l == "de" || l == "ger" || l == "deu") return "de";
+            if (l == "it" || l == "ita") return "it";
+            if (l == "ru" || l == "rus") return "ru";
+            if (l == "hi" || l == "hin") return "hi";
+            if (l == "th" || l == "tha") return "th";
+            if (l == "sv" || l == "swe" || l == "da" || l == "dan" || l == "no" || l == "nor") return "nordic";
+            return string.Empty;
+        }
+
+        private static string InferLanguageFromRegion(string region, List<string> locations)
+        {
+            if (locations != null && locations.Any(loc => loc != null && (loc.IndexOf("Hong Kong", StringComparison.OrdinalIgnoreCase) >= 0 || loc.Contains("香港"))))
+            {
+                return "yue";
+            }
+
+            switch (region)
+            {
+                case "华语": return "zh";
+                case "日本": return "ja";
+                case "韩国": return "ko";
+                case "欧美": return "en";
+                case "印度": return "hi";
+                default: return string.Empty;
+            }
         }
 
         private static bool IsChineseLanguage(string lang, string displayLang, string title)
@@ -1862,6 +2091,7 @@ namespace Emby.DailyPicks.Services
                 .Where(x => x != null
                             && x.Played
                             && !x.IsManualMarked
+                            && !(x.ExternalRating >= 1 && x.ExternalRating <= 2 && !x.IsFavorite)
                             && x.LastPlayedDateUtc.HasValue
                             && x.LastPlayedDateUtc.Value >= cutoff
                             && byId.ContainsKey(x.ItemInternalId)
@@ -1928,12 +2158,25 @@ namespace Emby.DailyPicks.Services
             foreach (var x in interactions)
             {
                 if (x == null || !byId.ContainsKey(x.ItemInternalId)) continue;
+                if (x.ExternalRating >= 1 && x.ExternalRating <= 2 && !x.IsFavorite) continue;
                 var xUid = NormalizeUserId(x.UserId);
                 if (filterCouple && !coupleUids.Contains(xUid)) continue;
                 if (singleUser && !string.Equals(xUid, normProfile, StringComparison.OrdinalIgnoreCase)) continue;
-                var watchW = x.IsManualMarked
-                    ? ((x.Played || x.PlayCount > 0) ? 0.45 : 0.0)
-                    : (x.PlayCount >= 2 ? 3.0 : (x.Played ? 1.5 : 0.0));
+                var isExternalOnly = x.IsExternalWatched && !x.Played && x.PlayCount == 0;
+                double watchW;
+                if (x.IsManualMarked || isExternalOnly)
+                {
+                    if (x.ExternalRating == 5) watchW = 4.0;
+                    else if (x.ExternalRating == 4) watchW = 2.4;
+                    else watchW = (x.Played || x.PlayCount > 0 || x.IsExternalWatched) ? 0.45 : 0.0;
+                }
+                else
+                {
+                    watchW = x.PlayCount >= 2 ? 3.0 : (x.Played ? 1.5 : 0.0);
+                    if (x.ExternalRating == 5) watchW += 1.5;
+                    else if (x.ExternalRating == 4) watchW += 0.8;
+                }
+
                 var w = (x.IsFavorite ? 5.0 : 0.0) + watchW;
                 if (w > 0)
                 {
@@ -1956,6 +2199,8 @@ namespace Emby.DailyPicks.Services
             List<UserInteraction> interactions,
             Dictionary<string, Dictionary<long, (int PlayedCount, string Note)>> seriesCatchupByUser,
             ExternalContextInfo externalContext,
+            HashSet<string> doubanMappedUserIds,
+            ActivityPlaybackIndex activityIndex,
             TfIdfCorpus sharedCorpus,
             Dictionary<string, UserPickSlate> prevUserPicks,
             DateTime todayLocal,
@@ -1965,7 +2210,7 @@ namespace Emby.DailyPicks.Services
             CancellationToken cancellationToken)
         {
             var result = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase);
-            if (candidates == null || candidates.Count == 0 || interactions == null || interactions.Count == 0)
+            if (candidates == null || candidates.Count == 0 || ((interactions == null || interactions.Count == 0) && (doubanMappedUserIds == null || doubanMappedUserIds.Count == 0)))
             {
                 return result;
             }
@@ -1977,13 +2222,21 @@ namespace Emby.DailyPicks.Services
             var activeUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var rewatchCutoffUtc = nowUtc.AddDays(-365);
 
+            if (doubanMappedUserIds != null)
+            {
+                foreach (var du in doubanMappedUserIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(du)) activeUsers.Add(NormalizeUserId(du));
+                }
+            }
+
             foreach (var x in interactions)
             {
                 if (x == null || string.IsNullOrWhiteSpace(x.UserId)) continue;
                 var uid = NormalizeUserId(x.UserId);
-                if (x.IsFavorite || x.Played || x.PlayCount > 0) activeUsers.Add(uid);
+                if (x.IsFavorite || x.Played || x.PlayCount > 0 || x.IsExternalWatched) activeUsers.Add(uid);
 
-                if (x.Played)
+                if (x.Played || x.IsExternalWatched)
                 {
                     if (!playedByUser.TryGetValue(uid, out var set))
                     {
@@ -2095,6 +2348,7 @@ namespace Emby.DailyPicks.Services
                             var basePool = (playedSet != null && playedSet.Count > 0)
                                 ? visibleCandidates.Where(c =>
                                     !playedSet.Contains(c.InternalId)
+                                    || (userCatchups != null && userCatchups.ContainsKey(c.InternalId))
                                     || (nostalgiaSet != null && nostalgiaSet.Contains(c.InternalId))
                                     || (upgradeSet != null && upgradeSet.Contains(c.InternalId))).ToList()
                                 : visibleCandidates;
@@ -2134,6 +2388,20 @@ namespace Emby.DailyPicks.Services
                                 }
                                 : null;
 
+                            var userImpressions = UpdateActiveImpressions(
+                                prevSlate?.Impressions,
+                                prevSlate?.ItemIds,
+                                prevSlate?.LastDate,
+                                visibleCandidates,
+                                interactions,
+                                activityIndex,
+                                new[] { capturedUid },
+                                todayLocal);
+                            var userImpCounts = BuildActiveImpressionCounts(userImpressions, todayLocal);
+                            var userExternalContext = externalContext != null
+                                ? externalContext.ShallowCloneForScope(userImpCounts)
+                                : (userImpCounts.Count > 0 ? new ExternalContextInfo { ActiveImpressionCounts = userImpCounts } : null);
+
                             var needUpgradeToLlm = useUserLlm && (prevSlate == null || !prevSlate.UsedLlm);
                             var sel = SelectionEngine.SelectDailyItems(
                                 userRule,
@@ -2144,7 +2412,7 @@ namespace Emby.DailyPicks.Services
                                 customSeed: null,
                                 profileContextItems: profileContext,
                                 interactions: interactions,
-                                externalContext: externalContext,
+                                externalContext: userExternalContext,
                                 nowUtcOverride: nowUtc,
                                 sharedCorpus: sharedCorpus);
 
@@ -2260,6 +2528,7 @@ namespace Emby.DailyPicks.Services
                                     Theme = userTheme,
                                     ItemIds = finalItems.Select(s => s.InternalId).ToList(),
                                     RecentKeys = updatedHist.RecentKeys,
+                                    Impressions = userImpressions,
                                 };
                             }
                         }
@@ -2335,7 +2604,402 @@ namespace Emby.DailyPicks.Services
                 EnableRichDimensions = src.EnableRichDimensions,
                 AllowNostalgiaRewatch = src.AllowNostalgiaRewatch,
                 DedupByWork = src.DedupByWork,
+                PreferChineseAudio = src.PreferChineseAudio,
             };
+        }
+
+        private async Task<HashSet<string>> ApplyDoubanSignalsAsync(
+            ExternalSignalsSettings externalSettings,
+            List<CandidateItem> libraryItems,
+            List<UserInteraction> interactions,
+            ExternalContextInfo externalContext,
+            DateTime nowUtc,
+            BatchRunCache batchCache,
+            CancellationToken cancellationToken)
+        {
+            var mappedEmbyUids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            DoubanCacheDocument doubanDoc;
+            if (batchCache != null && batchCache.DoubanLoaded)
+            {
+                doubanDoc = batchCache.DoubanCache;
+            }
+            else
+            {
+                doubanDoc = await DoubanSyncStore.SyncAndLoadAsync(
+                    externalSettings,
+                    Plugin.Instance?.DoubanCacheFilePath,
+                    _jsonSerializer,
+                    _logger,
+                    nowUtc,
+                    forceRefresh: false,
+                    cancellationToken).ConfigureAwait(false);
+                if (batchCache != null)
+                {
+                    batchCache.DoubanLoaded = true;
+                    batchCache.DoubanCache = doubanDoc;
+                }
+            }
+
+            if (doubanDoc == null || doubanDoc.Users == null || doubanDoc.Users.Count == 0)
+            {
+                return mappedEmbyUids;
+            }
+
+            var interactionIndex = new Dictionary<string, UserInteraction>(StringComparer.OrdinalIgnoreCase);
+            if (interactions != null)
+            {
+                foreach (var x in interactions)
+                {
+                    if (x == null || string.IsNullOrWhiteSpace(x.UserId) || x.ItemInternalId <= 0) continue;
+                    interactionIndex[$"{NormalizeUserId(x.UserId)}:{x.ItemInternalId}"] = x;
+                }
+            }
+
+            var shouldWriteBack = externalSettings.DoubanSyncWatchedToEmby;
+            var syncedKeys = batchCache?.DoubanSyncedKeysThisRun ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var maxSeasonCache = batchCache?.SeriesMaxSeasonNumberById ?? new Dictionary<long, int>();
+            var totalWriteBack = 0;
+
+            foreach (var mapping in externalSettings.DoubanUsers)
+            {
+                if (mapping == null) continue;
+                var embyUid = NormalizeUserId(mapping.EmbyUserId);
+                var doubanId = DoubanSyncStore.NormalizeDoubanId(mapping.DoubanId);
+                if (string.IsNullOrEmpty(embyUid) || string.IsNullOrEmpty(doubanId)) continue;
+                if (!doubanDoc.Users.TryGetValue(doubanId, out var ucache) || ucache == null) continue;
+
+                mappedEmbyUids.Add(embyUid);
+                var (matched, offLibProfile) = DoubanSyncStore.MatchAndBuildProfile(ucache, libraryItems);
+
+                if (offLibProfile != null && (offLibProfile.PositiveSampleCount > 0 || offLibProfile.NegativeSampleCount > 0))
+                {
+                    externalContext.ExternalUserProfiles[embyUid] = offLibProfile;
+                }
+
+                User embyUserForWriteBack = shouldWriteBack ? ResolveUser(embyUid) : null;
+
+                // Pre-compute highest watched Douban season per Emby Series so watching S1 doesn't hide unwatched S2..N!
+                var maxDoubanSeasonBySeries = new Dictionary<long, int>();
+                foreach (var rec in matched)
+                {
+                    if (rec.Interest != null &&
+                        string.Equals(rec.Interest.Status, "done", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(rec.CandidateMediaType, "Series", StringComparison.OrdinalIgnoreCase) &&
+                        rec.TargetSeasonNumber.HasValue)
+                    {
+                        if (!maxDoubanSeasonBySeries.TryGetValue(rec.CandidateInternalId, out var prevMax) ||
+                            rec.TargetSeasonNumber.Value > prevMax)
+                        {
+                            maxDoubanSeasonBySeries[rec.CandidateInternalId] = rec.TargetSeasonNumber.Value;
+                        }
+                    }
+                }
+
+                foreach (var rec in matched)
+                {
+                    var it = rec.Interest;
+                    if (it == null) continue;
+                    var key = $"{embyUid}:{rec.CandidateInternalId}";
+
+                    if (string.Equals(it.Status, "wish", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!externalContext.UserWishItemIds.TryGetValue(embyUid, out var wset))
+                        {
+                            wset = new HashSet<long>();
+                            externalContext.UserWishItemIds[embyUid] = wset;
+                        }
+
+                        wset.Add(rec.CandidateInternalId);
+                    }
+                    else if (string.Equals(it.Status, "done", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // For multi-season Series, only mark the entire Series as IsExternalWatched if Douban covers the latest local season
+                        var coversFullWork = true;
+                        if (string.Equals(rec.CandidateMediaType, "Series", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var localMaxSeason = GetSeriesMaxSeasonNumber(rec.CandidateInternalId, maxSeasonCache);
+                            var doubanMaxSeason = maxDoubanSeasonBySeries.TryGetValue(rec.CandidateInternalId, out var dm) ? dm : 1;
+                            coversFullWork = localMaxSeason <= 1 || doubanMaxSeason >= localMaxSeason;
+                        }
+
+                        if (interactionIndex.TryGetValue(key, out var existing))
+                        {
+                            // Preserve newest-first Douban rating (DoneItems is sorted newest-first)
+                            if (existing.ExternalRating == 0 && it.Rating > 0) existing.ExternalRating = it.Rating;
+                            // NEVER set IsExternalWatched on items already genuinely played in Emby (preserves recency/binge/buzz!)
+                            if (coversFullWork && !existing.Played && existing.PlayCount == 0)
+                            {
+                                existing.IsExternalWatched = true;
+                            }
+                        }
+                        else if (interactions != null)
+                        {
+                            var added = new UserInteraction
+                            {
+                                UserId = embyUid,
+                                ItemInternalId = rec.CandidateInternalId,
+                                Played = false,
+                                IsExternalWatched = coversFullWork,
+                                IsManualMarked = true,
+                                ExternalRating = it.Rating,
+                                LastPlayedDateUtc = DoubanSyncStore.ParseDoubanCreateTimeUtc(it.CreateTime),
+                            };
+                            interactions.Add(added);
+                            interactionIndex[key] = added;
+                        }
+
+                        if (embyUserForWriteBack != null)
+                        {
+                            var syncDedupKey = $"{embyUid}:{rec.CandidateInternalId}:{rec.TargetSeasonNumber?.ToString(CultureInfo.InvariantCulture) ?? "m"}";
+                            if (syncedKeys.Add(syncDedupKey))
+                            {
+                                totalWriteBack += TrySafeMarkPlayedInEmby(embyUserForWriteBack, rec);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (shouldWriteBack && totalWriteBack > 0)
+            {
+                _logger.Info("[DailyPicks] Douban watched sync safely marked {0} unwatched item(s) in Emby.", totalWriteBack);
+            }
+
+            return mappedEmbyUids;
+        }
+
+        private int GetSeriesMaxSeasonNumber(long seriesId, Dictionary<long, int> cache)
+        {
+            if (seriesId <= 0) return 1;
+            if (cache.TryGetValue(seriesId, out var cached)) return cached;
+            var maxSeason = 1;
+            try
+            {
+                var seasons = _libraryManager.GetItemList(new InternalItemsQuery
+                {
+                    AncestorIds = new[] { seriesId },
+                    IncludeItemTypes = new[] { "Season" },
+                    Recursive = true,
+                    IsVirtualItem = false,
+                }) ?? Array.Empty<BaseItem>();
+                foreach (var s in seasons)
+                {
+                    if (s != null && s.IndexNumber.HasValue && s.IndexNumber.Value > maxSeason)
+                    {
+                        maxSeason = s.IndexNumber.Value;
+                    }
+                }
+            }
+            catch
+            {
+                maxSeason = 1;
+            }
+
+            cache[seriesId] = maxSeason;
+            return maxSeason;
+        }
+
+        private int TrySafeMarkPlayedInEmby(User embyUser, DoubanMatchedRecord rec)
+        {
+            if (embyUser == null || rec == null || rec.CandidateInternalId <= 0) return 0;
+            try
+            {
+                var baseItem = _libraryManager.GetItemById(rec.CandidateInternalId);
+                if (baseItem == null) return 0;
+                var playedDateUtc = DoubanSyncStore.ParseDoubanCreateTimeUtc(rec.Interest?.CreateTime) ?? DateTime.UtcNow;
+
+                if (!string.Equals(rec.CandidateMediaType, "Series", StringComparison.OrdinalIgnoreCase))
+                {
+                    var ud = _userDataManager.GetUserData(embyUser, baseItem);
+                    if (ud == null || ud.Played || ud.PlaybackPositionTicks > 0) return 0;
+                    ud.Played = true;
+                    ud.LastPlayedDate = new DateTimeOffset(playedDateUtc, TimeSpan.Zero);
+                    _userDataManager.SaveUserData(embyUser, baseItem, ud, UserDataSaveReason.TogglePlayed, CancellationToken.None);
+                    return 1;
+                }
+
+                // For Series: strictly match the exact Season number (never fall back to S2/S3 when S1 is absent!)
+                if (!rec.TargetSeasonNumber.HasValue || rec.TargetSeasonNumber.Value <= 0) return 0;
+                var seasons = _libraryManager.GetItemList(new InternalItemsQuery
+                {
+                    Parent = baseItem,
+                    IncludeItemTypes = new[] { "Season" },
+                    IsVirtualItem = false,
+                }) ?? Array.Empty<BaseItem>();
+
+                var targetSeason = seasons.FirstOrDefault(s => s != null && s.IndexNumber == rec.TargetSeasonNumber.Value);
+                if (targetSeason == null) return 0;
+
+                var episodes = _libraryManager.GetItemList(new InternalItemsQuery
+                {
+                    Parent = targetSeason,
+                    IncludeItemTypes = new[] { "Episode" },
+                    IsVirtualItem = false,
+                }) ?? Array.Empty<BaseItem>();
+                if (episodes.Length == 0) return 0;
+
+                // Protect in-progress / partially watched seasons: only mark if ALL episodes are unplayed & non-resumable
+                var epDatas = new List<(BaseItem Ep, UserItemData Ud)>(episodes.Length);
+                foreach (var ep in episodes)
+                {
+                    if (ep == null) continue;
+                    var ud = _userDataManager.GetUserData(embyUser, ep);
+                    if (ud == null || ud.Played || ud.PlaybackPositionTicks > 0) return 0;
+                    epDatas.Add((ep, ud));
+                }
+
+                foreach (var (ep, ud) in epDatas)
+                {
+                    ud.Played = true;
+                    ud.LastPlayedDate = new DateTimeOffset(playedDateUtc, TimeSpan.Zero);
+                    _userDataManager.SaveUserData(embyUser, ep, ud, UserDataSaveReason.TogglePlayed, CancellationToken.None);
+                }
+
+                return 1;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        internal static Dictionary<string, ImpressionRecord> UpdateActiveImpressions(
+            Dictionary<string, ImpressionRecord> prevImpressions,
+            List<long> prevItemIds,
+            string prevSlateDateStr,
+            IReadOnlyList<CandidateItem> candidates,
+            IReadOnlyList<UserInteraction> interactions,
+            ActivityPlaybackIndex activityIndex,
+            IReadOnlyCollection<string> scopedUserIds,
+            DateTime todayLocal)
+        {
+            var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var expiryCutoffStr = todayLocal.AddDays(-60).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+            // 1. Copy non-expired previous impressions (auto-reset after 60 days)
+            var next = new Dictionary<string, ImpressionRecord>(StringComparer.OrdinalIgnoreCase);
+            if (prevImpressions != null)
+            {
+                foreach (var kv in prevImpressions)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null) continue;
+                    if (!string.IsNullOrEmpty(kv.Value.LastSeenDate) &&
+                        string.Compare(kv.Value.LastSeenDate, expiryCutoffStr, StringComparison.Ordinal) <= 0)
+                    {
+                        continue;
+                    }
+
+                    next[kv.Key] = new ImpressionRecord
+                    {
+                        ActiveCount = kv.Value.ActiveCount,
+                        LastSeenDate = kv.Value.LastSeenDate ?? string.Empty,
+                        LastCountedSlateDate = kv.Value.LastCountedSlateDate ?? string.Empty,
+                    };
+                }
+            }
+
+            if (prevItemIds == null || prevItemIds.Count == 0 || string.IsNullOrWhiteSpace(prevSlateDateStr) || activityIndex == null)
+            {
+                return next;
+            }
+
+            if (!DateTime.TryParseExact(prevSlateDateStr.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var prevSlateLocalDate))
+            {
+                return next;
+            }
+
+            // 2. Check whether the scoped user(s) actually had Emby activity AFTER the previous slate went live!
+            // If user didn't open Emby (busy), do NOT increment any impression count!
+            var prevSlateUtc = new DateTime(prevSlateLocalDate.Year, prevSlateLocalDate.Month, prevSlateLocalDate.Day, 0, 0, 0, DateTimeKind.Local).ToUniversalTime();
+            var hadRealActivity = false;
+            if (scopedUserIds != null && scopedUserIds.Count > 0)
+            {
+                foreach (var uid in scopedUserIds)
+                {
+                    if (activityIndex.LatestActiveUtcByUserId.TryGetValue(NormalizeUserId(uid), out var activeUtc) && activeUtc >= prevSlateUtc)
+                    {
+                        hadRealActivity = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                foreach (var activeUtc in activityIndex.LatestActiveUtcByUserId.Values)
+                {
+                    if (activeUtc >= prevSlateUtc)
+                    {
+                        hadRealActivity = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hadRealActivity) return next;
+
+            var candById = BuildSafeDict(candidates);
+            var playedIds = new HashSet<long>();
+            if (interactions != null)
+            {
+                var scopedSet = scopedUserIds != null && scopedUserIds.Count > 0
+                    ? new HashSet<string>(scopedUserIds.Select(NormalizeUserId), StringComparer.OrdinalIgnoreCase)
+                    : null;
+                foreach (var x in interactions)
+                {
+                    if (x == null || !(x.Played || x.PlayCount > 0 || x.IsFavorite || x.IsExternalWatched)) continue;
+                    if (scopedSet != null && !scopedSet.Contains(NormalizeUserId(x.UserId))) continue;
+                    playedIds.Add(x.ItemInternalId);
+                }
+            }
+
+            foreach (var id in prevItemIds)
+            {
+                if (!candById.TryGetValue(id, out var c)) continue;
+                var key = !string.IsNullOrWhiteSpace(c.DedupKey) ? c.DedupKey : ("id:" + c.InternalId);
+                if (playedIds.Contains(id))
+                {
+                    next.Remove(key);
+                    continue;
+                }
+
+                if (!next.TryGetValue(key, out var rec))
+                {
+                    rec = new ImpressionRecord();
+                    next[key] = rec;
+                }
+
+                // Count each slate date at most ONCE (idempotent across same-day re-runs)
+                if (!string.Equals(rec.LastCountedSlateDate, prevSlateDateStr, StringComparison.Ordinal))
+                {
+                    rec.ActiveCount++;
+                    rec.LastCountedSlateDate = prevSlateDateStr;
+                    rec.LastSeenDate = todayStr;
+                }
+            }
+
+            return next;
+        }
+
+        internal static Dictionary<string, int> BuildActiveImpressionCounts(
+            Dictionary<string, ImpressionRecord> impressions,
+            DateTime todayLocal)
+        {
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (impressions == null || impressions.Count == 0) return counts;
+            var expiryCutoffStr = todayLocal.AddDays(-60).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            foreach (var kv in impressions)
+            {
+                if (kv.Value == null || kv.Value.ActiveCount < 3) continue;
+                if (!string.IsNullOrEmpty(kv.Value.LastSeenDate) &&
+                    string.Compare(kv.Value.LastSeenDate, expiryCutoffStr, StringComparison.Ordinal) <= 0)
+                {
+                    continue;
+                }
+
+                counts[kv.Key] = kv.Value.ActiveCount;
+            }
+
+            return counts;
         }
 
         private static RuleHistory RebuildHistoryForFinalSelection(

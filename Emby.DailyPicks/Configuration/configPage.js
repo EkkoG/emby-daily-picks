@@ -94,7 +94,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 EnablePerUserLlm: true,
                 EnableRichDimensions: true,
                 AllowNostalgiaRewatch: true,
-                DedupByWork: true
+                DedupByWork: true,
+                PreferChineseAudio: false
             }, overrides || {});
         }
 
@@ -130,6 +131,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             if (cfg.External.EnableTheatricalLinks == null) cfg.External.EnableTheatricalLinks = true;
             if (!cfg.External.WatchlistRssUrls) cfg.External.WatchlistRssUrls = '';
             if (cfg.External.DiscoveryBoostTag == null) cfg.External.DiscoveryBoostTag = '智能淘片';
+            if (cfg.External.DoubanEnabled == null) cfg.External.DoubanEnabled = false;
+            if (!Array.isArray(cfg.External.DoubanUsers)) cfg.External.DoubanUsers = [];
+            if (cfg.External.DoubanSyncWatchedToEmby == null) cfg.External.DoubanSyncWatchedToEmby = false;
         }
 
         function showBanner(msg, isError) {
@@ -208,6 +212,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
             var weatherOn = !!view.querySelector('#extWeatherEnabled').checked;
             view.querySelector('#extWeatherFields').style.display = weatherOn ? 'grid' : 'none';
+
+            var doubanOn = !!view.querySelector('#extDoubanEnabled').checked;
+            view.querySelector('#extDoubanWrap').style.display = doubanOn ? 'block' : 'none';
         }
 
         function syncRuleEditorVisibility() {
@@ -269,8 +276,202 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#extTmdbKey').value = ext.TmdbApiKey || '';
             view.querySelector('#extWatchlistRss').value = ext.WatchlistRssUrls || '';
             view.querySelector('#extDiscoveryBoostTag').value = ext.DiscoveryBoostTag != null ? ext.DiscoveryBoostTag : '智能淘片';
+            view.querySelector('#extDoubanEnabled').checked = !!ext.DoubanEnabled;
+            view.querySelector('#extDoubanSyncWatched').checked = !!ext.DoubanSyncWatchedToEmby;
+            renderDoubanRows(ext.DoubanUsers || []);
 
             syncGlobalVisibility();
+        }
+
+        function renderDoubanRows(rows) {
+            var container = view.querySelector('#extDoubanRows');
+            if (!container) return;
+            var users = serverStatus.Users || [];
+            container.innerHTML = '';
+            (rows || []).forEach(function (item) {
+                appendDoubanRow(item || {});
+            });
+            if (!rows || !rows.length) {
+                container.innerHTML = '<div class="dp-muted">尚未添加成员映射，点击上方「+ 添加成员」或「批量粘贴 / 复制文本」快速配置。</div>';
+            }
+        }
+
+        function appendDoubanRow(item) {
+            var container = view.querySelector('#extDoubanRows');
+            if (!container) return;
+            if (!container.querySelector('.dp-map-row')) {
+                container.innerHTML = '';
+            }
+            var users = serverStatus.Users || [];
+            var row = document.createElement('div');
+            row.className = 'dp-map-row';
+
+            var sel = document.createElement('select');
+            sel.className = 'dp-map-user';
+            var emptyOpt = document.createElement('option');
+            emptyOpt.value = '';
+            emptyOpt.textContent = '选择 Emby 用户...';
+            sel.appendChild(emptyOpt);
+            var targetUid = normUid(item.EmbyUserId);
+            var matchedUser = false;
+            users.forEach(function (u) {
+                var opt = document.createElement('option');
+                opt.value = u.Id;
+                opt.textContent = u.Name;
+                if (targetUid && normUid(u.Id) === targetUid) {
+                    opt.selected = true;
+                    matchedUser = true;
+                }
+                sel.appendChild(opt);
+            });
+            if (item.EmbyUserId && !matchedUser) {
+                var fallbackOpt = document.createElement('option');
+                fallbackOpt.value = item.EmbyUserId;
+                fallbackOpt.textContent = '已保存用户 (' + item.EmbyUserId + ')';
+                fallbackOpt.selected = true;
+                sel.appendChild(fallbackOpt);
+            }
+
+            var input = document.createElement('input');
+            input.type = 'text';
+            input.className = 'dp-map-did';
+            input.placeholder = '豆瓣 ID 或主页链接（如 alice_db）';
+            input.value = item.DoubanId || '';
+
+            var nick = document.createElement('span');
+            nick.className = 'dp-map-nick';
+            nick.textContent = item.DoubanNickname || '';
+            input.addEventListener('input', function () {
+                nick.textContent = '';
+            });
+
+            var btnVerify = document.createElement('button');
+            btnVerify.type = 'button';
+            btnVerify.className = 'dp-preset-btn';
+            btnVerify.textContent = '校验';
+            btnVerify.addEventListener('click', function () {
+                var raw = (input.value || '').trim();
+                if (!raw) {
+                    toast('请先填写豆瓣 ID 或主页链接');
+                    return;
+                }
+                btnVerify.disabled = true;
+                btnVerify.textContent = '校验中...';
+                ApiClient.ajax({
+                    type: 'POST',
+                    url: ApiClient.getUrl('DailyPicks/VerifyDouban'),
+                    data: JSON.stringify({ DoubanId: raw }),
+                    contentType: 'application/json',
+                    dataType: 'json'
+                }).then(function (resp) {
+                    btnVerify.disabled = false;
+                    btnVerify.textContent = '校验';
+                    if (resp && resp.Success) {
+                        input.value = resp.DoubanId || raw;
+                        nick.textContent = resp.Nickname || '';
+                        nick.style.color = '#67d65e';
+                        toast('校验成功：' + (resp.Nickname || resp.DoubanId) + '（看过 ' + (resp.DoneTotal || 0) + '，想看 ' + (resp.WishTotal || 0) + '）');
+                    } else {
+                        nick.textContent = '无效';
+                        nick.style.color = '#ef6c6c';
+                        toast('校验失败：' + (resp && resp.Error ? resp.Error : '未知错误'));
+                    }
+                }).catch(function (err) {
+                    btnVerify.disabled = false;
+                    btnVerify.textContent = '校验';
+                    toast('校验请求失败：' + (err && err.message ? err.message : err));
+                });
+            });
+
+            var btnDel = document.createElement('button');
+            btnDel.type = 'button';
+            btnDel.className = 'dp-preset-btn';
+            btnDel.style.color = '#ef6c6c';
+            btnDel.textContent = '删除';
+            btnDel.addEventListener('click', function () {
+                row.remove();
+                if (!container.querySelector('.dp-map-row')) {
+                    container.innerHTML = '<div class="dp-muted">尚未添加成员映射，点击上方「+ 添加成员」或「批量粘贴 / 复制文本」快速配置。</div>';
+                }
+            });
+
+            row.appendChild(sel);
+            row.appendChild(input);
+            row.appendChild(nick);
+            row.appendChild(btnVerify);
+            row.appendChild(btnDel);
+            container.appendChild(row);
+        }
+
+        function readDoubanRowsFromDom() {
+            var rows = [];
+            var seen = {};
+            view.querySelectorAll('#extDoubanRows .dp-map-row').forEach(function (row) {
+                var uid = (row.querySelector('.dp-map-user').value || '').trim();
+                var did = (row.querySelector('.dp-map-did').value || '').trim();
+                var nickEl = row.querySelector('.dp-map-nick');
+                var nick = nickEl ? (nickEl.textContent || '').trim() : '';
+                if (nick === '无效') nick = '';
+                if (!uid || !did) return;
+                var key = normUid(uid);
+                if (seen[key]) return;
+                seen[key] = true;
+                rows.push({ EmbyUserId: uid, DoubanId: did, DoubanNickname: nick });
+            });
+            return rows;
+        }
+
+        function formatDoubanRowsAsText(rows) {
+            var nameByUid = {};
+            (serverStatus.Users || []).forEach(function (u) {
+                nameByUid[normUid(u.Id)] = u.Name;
+            });
+            return (rows || []).map(function (r) {
+                var uname = nameByUid[normUid(r.EmbyUserId)] || r.EmbyUserId;
+                return uname + '=' + r.DoubanId;
+            }).join('\n');
+        }
+
+        function importDoubanText(text) {
+            var uidByName = {};
+            var uidByNorm = {};
+            (serverStatus.Users || []).forEach(function (u) {
+                uidByName[String(u.Name || '').trim().toLowerCase()] = u.Id;
+                uidByNorm[normUid(u.Id)] = u.Id;
+            });
+            var existingNick = {};
+            readDoubanRowsFromDom().forEach(function (r) {
+                existingNick[String(r.DoubanId || '').toLowerCase()] = r.DoubanNickname || '';
+            });
+            var parsed = [];
+            var unmatched = [];
+            String(text || '').split(/\r?\n/).forEach(function (line) {
+                var clean = line.trim();
+                if (!clean || clean.indexOf('#') === 0) return;
+                var m = clean.match(/^([^=：:,]+?)\s*[=：:,]\s*(.+)$/);
+                if (!m) return;
+                var left = m[1].trim();
+                var right = m[2].trim();
+                if (!left || !right) return;
+                var uid = uidByName[left.toLowerCase()] || uidByNorm[normUid(left)] || '';
+                if (!uid) {
+                    unmatched.push(left);
+                    return;
+                }
+                parsed.push({
+                    EmbyUserId: uid,
+                    DoubanId: right,
+                    DoubanNickname: existingNick[right.toLowerCase()] || ''
+                });
+            });
+            if (parsed.length) {
+                renderDoubanRows(parsed);
+            }
+            if (unmatched.length) {
+                toast('已导入 ' + parsed.length + ' 条；未匹配到 Emby 用户：' + unmatched.join('、'));
+            } else {
+                toast('已导入 ' + parsed.length + ' 条成员映射，记得点底部「保存设置」');
+            }
         }
 
         function readLlmSettingsFromDom() {
@@ -298,7 +499,10 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 WeatherLongitude: (view.querySelector('#extWeatherLon').value || '').trim(),
                 TmdbApiKey: (view.querySelector('#extTmdbKey').value || '').trim(),
                 WatchlistRssUrls: (view.querySelector('#extWatchlistRss').value || '').trim(),
-                DiscoveryBoostTag: (view.querySelector('#extDiscoveryBoostTag').value || '').trim()
+                DiscoveryBoostTag: (view.querySelector('#extDiscoveryBoostTag').value || '').trim(),
+                DoubanEnabled: !!view.querySelector('#extDoubanEnabled').checked,
+                DoubanUsers: readDoubanRowsFromDom(),
+                DoubanSyncWatchedToEmby: !!view.querySelector('#extDoubanSyncWatched').checked
             });
         }
 
@@ -525,6 +729,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fAllowRewatch').checked = r.AllowNostalgiaRewatch !== false;
             view.querySelector('#fEnabled').checked = r.Enabled !== false;
             view.querySelector('#fDedupByWork').checked = r.DedupByWork !== false;
+            view.querySelector('#fPreferChineseAudio').checked = !!r.PreferChineseAudio;
 
             renderLibraryCheckboxes(r.LibraryIds || '');
             renderCoupleUserCheckboxes(r.CoupleUserIds || '');
@@ -617,7 +822,8 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 EnablePerUserLlm: !!view.querySelector('#fEnablePerUserLlm').checked,
                 EnableRichDimensions: !!view.querySelector('#fEnableRichDims').checked,
                 AllowNostalgiaRewatch: !!view.querySelector('#fAllowRewatch').checked,
-                DedupByWork: !!view.querySelector('#fDedupByWork').checked
+                DedupByWork: !!view.querySelector('#fDedupByWork').checked,
+                PreferChineseAudio: !!view.querySelector('#fPreferChineseAudio').checked
             });
         }
 
@@ -766,6 +972,35 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         view.querySelector('#llmEnabled').addEventListener('change', syncGlobalVisibility);
         view.querySelector('#llmEnableEmbeddings').addEventListener('change', syncGlobalVisibility);
         view.querySelector('#extWeatherEnabled').addEventListener('change', syncGlobalVisibility);
+        view.querySelector('#extDoubanEnabled').addEventListener('change', syncGlobalVisibility);
+
+        view.querySelector('#btnAddDoubanRow').addEventListener('click', function () {
+            if (!isBusy) appendDoubanRow({});
+        });
+        view.querySelector('#btnToggleDoubanBatch').addEventListener('click', function () {
+            var wrap = view.querySelector('#extDoubanBatchWrap');
+            var showing = wrap.style.display !== 'none';
+            if (!showing) {
+                view.querySelector('#extDoubanBatchText').value = formatDoubanRowsAsText(readDoubanRowsFromDom());
+            }
+            wrap.style.display = showing ? 'none' : 'block';
+        });
+        view.querySelector('#btnApplyDoubanBatch').addEventListener('click', function () {
+            importDoubanText(view.querySelector('#extDoubanBatchText').value);
+        });
+        view.querySelector('#btnCopyDoubanBatch').addEventListener('click', function () {
+            var txt = formatDoubanRowsAsText(readDoubanRowsFromDom());
+            view.querySelector('#extDoubanBatchText').value = txt;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(txt).then(function () {
+                    toast('已复制映射文本');
+                }).catch(function () {
+                    toast('已生成文本，请手动复制');
+                });
+            } else {
+                toast('已生成文本，请手动复制');
+            }
+        });
 
         view.querySelector('#fOutputType').addEventListener('change', syncRuleEditorVisibility);
         view.querySelector('#fMediaTypes').addEventListener('change', syncRuleEditorVisibility);

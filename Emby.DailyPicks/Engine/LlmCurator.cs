@@ -228,6 +228,9 @@ namespace Emby.DailyPicks.Engine
 
                 if (c.RuntimeMinutes.HasValue && c.RuntimeMinutes.Value > 0) sb.Append($"\"min\":{c.RuntimeMinutes.Value},");
                 if (!string.IsNullOrEmpty(c.Region)) sb.Append($"\"region\":{JsonString(c.Region)},");
+                if (!string.IsNullOrEmpty(c.OriginalLanguage)) sb.Append($"\"lang\":{JsonString(c.OriginalLanguage)},");
+                if (!string.IsNullOrEmpty(c.OfficialRating)) sb.Append($"\"cert\":{JsonString(c.OfficialRating)},");
+                if (c.Studios != null && c.Studios.Count > 0) sb.Append($"\"studio\":{JsonString(c.Studios[0])},");
                 if (!string.IsNullOrEmpty(c.QualityBadge)) sb.Append($"\"spec\":{JsonString(c.QualityBadge)},");
 
                 sb.Append($"\"plays\":{c.GlobalPlayUsers},");

@@ -67,6 +67,29 @@ namespace Emby.DailyPicks.Configuration
         /// Leave empty to disable.
         /// </summary>
         public string DiscoveryBoostTag { get; set; } = "智能淘片";
+
+        /// <summary>
+        /// Enable optional built-in Douban public data source (zero cookie, incremental cache).
+        /// </summary>
+        public bool DoubanEnabled { get; set; } = false;
+
+        /// <summary>
+        /// Emby UserId <-> Douban ID mapping table for per-user 1-5 star taste, wishlist &amp; watched dedup.
+        /// </summary>
+        public List<DoubanUserMapping> DoubanUsers { get; set; } = new List<DoubanUserMapping>();
+
+        /// <summary>
+        /// Optional: automatically mark newly matched Douban "watched" movies/seasons as played in Emby
+        /// (default OFF; never overwrites in-progress playback).
+        /// </summary>
+        public bool DoubanSyncWatchedToEmby { get; set; } = false;
+    }
+
+    public class DoubanUserMapping
+    {
+        public string EmbyUserId { get; set; } = string.Empty;
+        public string DoubanId { get; set; } = string.Empty;
+        public string DoubanNickname { get; set; } = string.Empty;
     }
 
     public class LlmSettings
@@ -285,5 +308,10 @@ namespace Emby.DailyPicks.Configuration
         /// Deduplicate multiple versions of the same movie/series by ProviderId or normalized title.
         /// </summary>
         public bool DedupByWork { get; set; } = true;
+
+        /// <summary>
+        /// Optional: boost items that contain Mandarin/Cantonese Chinese audio dubs (useful for elder/family profiles).
+        /// </summary>
+        public bool PreferChineseAudio { get; set; } = false;
     }
 }

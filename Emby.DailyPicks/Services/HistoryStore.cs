@@ -249,6 +249,7 @@ namespace Emby.DailyPicks.Services
                         RecentKeys = kv.Value.RecentKeys != null
                             ? new Dictionary<string, string>(kv.Value.RecentKeys, StringComparer.OrdinalIgnoreCase)
                             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                        Impressions = SelectionEngine.CloneImpressions(kv.Value.Impressions),
                     };
                 }
             }
@@ -266,6 +267,7 @@ namespace Emby.DailyPicks.Services
                 RecentKeys = src.RecentKeys != null
                     ? new Dictionary<string, string>(src.RecentKeys, StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                Impressions = SelectionEngine.CloneImpressions(src.Impressions),
                 UserPicks = userPicks,
             };
         }

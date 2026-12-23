@@ -52,6 +52,12 @@
         .dp-hint { font-size: 0.84em; opacity: 0.72; margin-top: 6px; }
         .dp-warn-inline { font-size: 0.84em; color: #eab308; margin-top: 4px; }
         .dp-empty { padding: 28px 16px; text-align: center; border: 1px dashed rgba(128,128,128,0.32); border-radius: 8px; }
+        .dp-map-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; padding: 8px 10px; border-radius: 6px; background: rgba(128,128,128,0.08); border: 1px solid rgba(128,128,128,0.18); }
+        .dp-map-row select, .dp-map-row input { padding: 6px 8px; border-radius: 4px; border: 1px solid rgba(128,128,128,0.35); background: rgba(0,0,0,0.22); color: inherit; font-size: 0.92em; }
+        .dp-map-user { flex: 1 1 160px; min-width: 140px; }
+        .dp-map-did { flex: 1.5 1 210px; min-width: 170px; }
+        .dp-map-nick { font-size: 0.85em; color: #67d65e; min-width: 72px; }
+        .dp-textarea { width: 100%; box-sizing: border-box; min-height: 110px; padding: 8px 10px; border-radius: 6px; border: 1px solid rgba(128,128,128,0.35); background: rgba(0,0,0,0.22); color: inherit; font-family: monospace; font-size: 0.88em; }
     </style>
 
     <div data-role="content">
@@ -314,6 +320,10 @@
                                     <input is="emby-checkbox" type="checkbox" id="fDedupByWork" />
                                     <span>按作品去重（同一片子的多版本只留最好的一个）</span>
                                 </label>
+                                <label class="checkboxContainer" style="margin:0;">
+                                    <input is="emby-checkbox" type="checkbox" id="fPreferChineseAudio" />
+                                    <span>优先推荐含国语/粤语配音的影片（适合长辈或家庭合看规则）</span>
+                                </label>
                             </div>
                         </div>
                     </details>
@@ -427,6 +437,36 @@
                         <input is="emby-checkbox" type="checkbox" id="extEnableTheatrical" />
                         <span>院线正在上映或快上映续集时，自动把片库里的前作推出来重温</span>
                     </label>
+                </div>
+
+                <div class="dp-card">
+                    <div class="dp-card-title">豆瓣数据源（可选，免 Cookie）</div>
+                    <label class="checkboxContainer" style="margin:0;">
+                        <input is="emby-checkbox" type="checkbox" id="extDoubanEnabled" />
+                        <span>启用内置豆瓣数据源（按人拉取公开「看过 / 想看」与 1~5 星评分，自动补充口味、定向推送想看并跳过站外已看）</span>
+                    </label>
+                    <div id="extDoubanWrap" class="dp-subbox" style="display:none;">
+                        <div class="dp-muted" style="margin-bottom:10px;">首次新增成员时低速拉取历史并本地缓存，之后每天仅增量同步最新记录；遇限流自动沿用缓存，不影响推荐运行。</div>
+                        <div class="dp-actions" style="margin-bottom:10px;">
+                            <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnAddDoubanRow">+ 添加成员</button>
+                            <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnToggleDoubanBatch">批量粘贴 / 复制文本</button>
+                        </div>
+                        <div id="extDoubanBatchWrap" class="dp-subbox" style="display:none; margin-bottom:10px;">
+                            <div class="dp-muted" style="margin-bottom:6px;">每行一条，格式为 <code>Emby用户名=豆瓣ID</code>（如 <code>alice=alice_db</code>），可与智能淘片插件直接互相复制粘贴：</div>
+                            <textarea id="extDoubanBatchText" class="dp-textarea" placeholder="alice=alice_db&#10;bob=10000001"></textarea>
+                            <div class="dp-actions" style="margin-top:8px;">
+                                <button is="emby-button" type="button" class="raised dp-btn-primary" id="btnApplyDoubanBatch">应用导入</button>
+                                <button is="emby-button" type="button" class="raised dp-btn-inline" id="btnCopyDoubanBatch">复制文本</button>
+                            </div>
+                        </div>
+                        <div id="extDoubanRows"></div>
+                        <div style="margin-top:10px;">
+                            <label class="checkboxContainer" style="margin:0;">
+                                <input is="emby-checkbox" type="checkbox" id="extDoubanSyncWatched" />
+                                <span>自动将豆瓣新增「看过」同步标记到 Emby（默认关闭；仅标记未看影片，严格匹配季号，不覆盖正在看的进度）</span>
+                            </label>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="dp-card">

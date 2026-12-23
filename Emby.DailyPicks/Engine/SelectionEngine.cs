@@ -45,6 +45,23 @@ namespace Emby.DailyPicks.Engine
         public HashSet<string> NormalizedTitles { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
 
+    public class ImpressionRecord
+    {
+        public int ActiveCount { get; set; }
+        public string LastSeenDate { get; set; } = string.Empty;
+        public string LastCountedSlateDate { get; set; } = string.Empty;
+    }
+
+    public class ExternalUserProfileData
+    {
+        public Dictionary<string, double> PositiveFeatures { get; set; } =
+            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, double> NegativeFeatures { get; set; } =
+            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        public int PositiveSampleCount { get; set; }
+        public int NegativeSampleCount { get; set; }
+    }
+
     public class ExternalContextInfo
     {
         public WeatherContextInfo Weather { get; set; }
@@ -54,6 +71,40 @@ namespace Emby.DailyPicks.Engine
         public Dictionary<long, float[]> ItemEmbeddings { get; set; }
         public float[] CuratorPromptEmbedding { get; set; }
         public string DiscoveryBoostTag { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Per-user personal wishlist ItemIds from built-in external sources (e.g. Douban wish), keyed by normalized Emby UserId.
+        /// </summary>
+        public Dictionary<string, HashSet<long>> UserWishItemIds { get; set; } =
+            new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Per-user out-of-library feature profile (e.g. Douban watched items not present in Emby), keyed by normalized Emby UserId.
+        /// </summary>
+        public Dictionary<string, ExternalUserProfileData> ExternalUserProfiles { get; set; } =
+            new Dictionary<string, ExternalUserProfileData>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Optional active-day impression counts (DedupKey -> active unclicked count) for gentle tie-breaker decay.
+        /// </summary>
+        public Dictionary<string, int> ActiveImpressionCounts { get; set; }
+
+        public ExternalContextInfo ShallowCloneForScope(Dictionary<string, int> scopedImpressions)
+        {
+            return new ExternalContextInfo
+            {
+                Weather = Weather,
+                TmdbTrendingKeys = TmdbTrendingKeys,
+                Theatrical = Theatrical,
+                Watchlist = Watchlist,
+                ItemEmbeddings = ItemEmbeddings,
+                CuratorPromptEmbedding = CuratorPromptEmbedding,
+                DiscoveryBoostTag = DiscoveryBoostTag,
+                UserWishItemIds = UserWishItemIds,
+                ExternalUserProfiles = ExternalUserProfiles,
+                ActiveImpressionCounts = scopedImpressions,
+            };
+        }
     }
 
     public class TfIdfCorpus
@@ -98,6 +149,12 @@ namespace Emby.DailyPicks.Engine
         public double QualitySpecScore { get; set; }
         public string QualityBadge { get; set; } = string.Empty;
         public bool HasChineseSubtitle { get; set; }
+        public bool HasBilingualOrStyledSub { get; set; }
+        public bool HasChineseAudio { get; set; }
+        public string OriginalLanguage { get; set; } = string.Empty;
+        public string OfficialRating { get; set; } = string.Empty;
+        public bool IsMatureRating { get; set; }
+        public bool IsEpisodicSeries { get; set; }
         public bool IsForeignLanguage { get; set; }
         public int GlobalPlayUsers { get; set; }
         public int GlobalFavoriteUsers { get; set; }
@@ -162,6 +219,12 @@ namespace Emby.DailyPicks.Engine
                 QualitySpecScore = QualitySpecScore,
                 QualityBadge = QualityBadge,
                 HasChineseSubtitle = HasChineseSubtitle,
+                HasBilingualOrStyledSub = HasBilingualOrStyledSub,
+                HasChineseAudio = HasChineseAudio,
+                OriginalLanguage = OriginalLanguage,
+                OfficialRating = OfficialRating,
+                IsMatureRating = IsMatureRating,
+                IsEpisodicSeries = IsEpisodicSeries,
                 IsForeignLanguage = IsForeignLanguage,
                 GlobalPlayUsers = GlobalPlayUsers,
                 GlobalFavoriteUsers = GlobalFavoriteUsers,
@@ -200,6 +263,7 @@ namespace Emby.DailyPicks.Engine
         public string Theme { get; set; } = string.Empty;
         public List<long> ItemIds { get; set; } = new List<long>();
         public Dictionary<string, string> RecentKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, ImpressionRecord> Impressions { get; set; } = new Dictionary<string, ImpressionRecord>(StringComparer.OrdinalIgnoreCase);
     }
 
     public class RuleHistory
@@ -213,6 +277,7 @@ namespace Emby.DailyPicks.Engine
         public bool ManagedOverviewWritten { get; set; }
         public List<long> TodayItemIds { get; set; } = new List<long>();
         public Dictionary<string, string> RecentKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, ImpressionRecord> Impressions { get; set; } = new Dictionary<string, ImpressionRecord>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, UserPickSlate> UserPicks { get; set; } = new Dictionary<string, UserPickSlate>(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -283,6 +348,7 @@ namespace Emby.DailyPicks.Engine
                 rule.EnableRichDimensions ? "1" : "0",
                 rule.AllowNostalgiaRewatch ? "1" : "0",
                 rule.DedupByWork ? "1" : "0",
+                rule.PreferChineseAudio ? "1" : "0",
             });
 
             using (var sha = SHA256.Create())
@@ -446,7 +512,7 @@ namespace Emby.DailyPicks.Engine
                 couplePlayedIds = new HashSet<long>();
                 foreach (var inter in interactions)
                 {
-                    if (inter == null || !inter.Played || string.IsNullOrWhiteSpace(inter.UserId)) continue;
+                    if (inter == null || !(inter.Played || inter.PlayCount > 0 || inter.IsExternalWatched) || string.IsNullOrWhiteSpace(inter.UserId)) continue;
                     var normUid = inter.UserId.Trim().Replace("-", string.Empty).ToLowerInvariant();
                     if (coupleUids.Contains(normUid)) couplePlayedIds.Add(inter.ItemInternalId);
                 }
@@ -592,6 +658,7 @@ namespace Emby.DailyPicks.Engine
                 ManagedOverviewWritten = history.ManagedOverviewWritten,
                 TodayItemIds = picked.Select(p => p.InternalId).ToList(),
                 RecentKeys = recentKeys,
+                Impressions = history.Impressions,
                 UserPicks = history.UserPicks,
             };
 
@@ -913,8 +980,27 @@ namespace Emby.DailyPicks.Engine
                 RecentKeys = src.RecentKeys != null
                     ? new Dictionary<string, string>(src.RecentKeys, StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                Impressions = CloneImpressions(src.Impressions),
                 UserPicks = CloneUserPicks(src.UserPicks),
             };
+        }
+
+        internal static Dictionary<string, ImpressionRecord> CloneImpressions(Dictionary<string, ImpressionRecord> src)
+        {
+            var copy = new Dictionary<string, ImpressionRecord>(StringComparer.OrdinalIgnoreCase);
+            if (src == null) return copy;
+            foreach (var kv in src)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null) continue;
+                copy[kv.Key] = new ImpressionRecord
+                {
+                    ActiveCount = kv.Value.ActiveCount,
+                    LastSeenDate = kv.Value.LastSeenDate ?? string.Empty,
+                    LastCountedSlateDate = kv.Value.LastCountedSlateDate ?? string.Empty,
+                };
+            }
+
+            return copy;
         }
 
         private static Dictionary<string, UserPickSlate> CloneUserPicks(Dictionary<string, UserPickSlate> src)
@@ -935,6 +1021,7 @@ namespace Emby.DailyPicks.Engine
                     RecentKeys = kv.Value.RecentKeys != null
                         ? new Dictionary<string, string>(kv.Value.RecentKeys, StringComparer.OrdinalIgnoreCase)
                         : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                    Impressions = CloneImpressions(kv.Value.Impressions),
                 };
             }
 

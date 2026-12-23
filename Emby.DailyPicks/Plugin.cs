@@ -36,6 +36,9 @@ namespace Emby.DailyPicks
         public string EmbeddingsFilePath =>
             Path.Combine(ApplicationPaths.PluginConfigurationsPath, "Emby.DailyPicks.embeddings.tsv");
 
+        public string DoubanCacheFilePath =>
+            Path.Combine(ApplicationPaths.PluginConfigurationsPath, "Emby.DailyPicks.douban.json");
+
         public string EmbyCachePath =>
             ApplicationPaths?.CachePath ?? string.Empty;
 

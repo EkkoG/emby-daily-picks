@@ -57,6 +57,13 @@ namespace Emby.DailyPicks.Api
         public string WatchlistRssUrls { get; set; }
     }
 
+    [Route("/DailyPicks/VerifyDouban", "POST", Summary = "Verify a Douban ID or profile URL and return nickname and interest counts")]
+    [Authenticated(Roles = "Admin")]
+    public class VerifyDoubanRequest : IReturn<DoubanVerifyResult>
+    {
+        public string DoubanId { get; set; }
+    }
+
     [Route("/DailyPicks/UserPicks", "GET", Summary = "Get personalized daily pick ItemIds for a user (falls back to shared rule picks)")]
     [Authenticated]
     public class GetUserPicksRequest : IReturn<UserPicksLookupResult>
@@ -255,6 +262,26 @@ namespace Emby.DailyPicks.Api
         public Task<object> Post(TestExternalSignalsRequest request)
         {
             return TestExternalInternalAsync(request);
+        }
+
+        public Task<object> Post(VerifyDoubanRequest request)
+        {
+            return VerifyDoubanInternalAsync(request);
+        }
+
+        private async Task<object> VerifyDoubanInternalAsync(VerifyDoubanRequest request)
+        {
+            using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+            {
+                try
+                {
+                    return await _service.VerifyDoubanUserAsync(request?.DoubanId ?? string.Empty, cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return new DoubanVerifyResult { Success = false, Error = "校验超时，请稍后重试" };
+                }
+            }
         }
 
         private async Task<object> TestExternalInternalAsync(TestExternalSignalsRequest request)
