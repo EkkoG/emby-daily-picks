@@ -23,7 +23,7 @@ namespace Emby.DailyPicks
         public override string Name => "Daily Picks";
 
         public override string Description =>
-            "v6.0 通用智能每日精选插件：支持电影、剧集与混合库多规则每日轮换，内置四族软饱和多维引擎、贝叶斯评分置信度、IMDb 公开票数、可选 LLM/向量语义策展与千人千面，支持 BoxSet / Playlist / VirtualOnly 输出。";
+            "v7.0 每日个性推荐插件：每天按规则为每位 Emby 成员独立生成首页「为你推荐」，自动排除个人已看内容，结合评分票数校准、续集防剧透、追剧续看与可选豆瓣/AI 选片，通过 /DailyPicks/UserPicks 接口直接输出，不创建多余合集或播放列表。";
 
         public override Guid Id => new Guid("8b4d7e2a-3f1c-4a9e-b62d-9c5f0e81a4b2");
 

@@ -6,11 +6,8 @@ using System.Threading.Tasks;
 using Emby.DailyPicks.Configuration;
 using Emby.DailyPicks.Services;
 using MediaBrowser.Common.Extensions;
-using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
-using MediaBrowser.Controller.Playlists;
-using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Querying;
@@ -98,12 +95,10 @@ namespace Emby.DailyPicks.Api
         public string RuleId { get; set; }
         public string LastDate { get; set; }
         public string LastUpdatedUtc { get; set; }
-        public string LastTargetId { get; set; }
-        public string LastTheme { get; set; }
-        public string LastEditorial { get; set; }
-        public int CurrentCount { get; set; }
+        public int FallbackCount { get; set; }
         public int CooldownTrackedCount { get; set; }
         public int PerUserCount { get; set; }
+        public int PerUserLlmCount { get; set; }
     }
 
     public class DailyPicksStatusResponse
@@ -129,29 +124,23 @@ namespace Emby.DailyPicks.Api
 
         public DailyPicksApiService(
             ILibraryManager libraryManager,
-            ICollectionManager collectionManager,
-            IPlaylistManager playlistManager,
             IUserManager userManager,
             IUserDataManager userDataManager,
             IAuthorizationContext authContext,
             IJsonSerializer jsonSerializer,
             ILogManager logManager,
-            IActivityManager activityManager,
-            IProviderManager providerManager)
+            IActivityManager activityManager)
         {
             _libraryManager = libraryManager;
             _userManager = userManager;
             _authContext = authContext;
             _service = new DailyPicksService(
                 libraryManager,
-                collectionManager,
-                playlistManager,
                 userManager,
                 userDataManager,
                 jsonSerializer,
                 logManager,
-                activityManager,
-                providerManager);
+                activityManager);
         }
 
         public DailyPicksStatusResponse Get(GetDailyPicksStatusRequest request)
@@ -199,12 +188,10 @@ namespace Emby.DailyPicks.Api
                     RuleId = kv.Key,
                     LastDate = h?.LastDate ?? string.Empty,
                     LastUpdatedUtc = h?.LastUpdatedUtc ?? string.Empty,
-                    LastTargetId = h?.LastTargetId ?? string.Empty,
-                    LastTheme = h?.LastTheme ?? string.Empty,
-                    LastEditorial = h?.LastEditorial ?? string.Empty,
-                    CurrentCount = h?.TodayItemIds?.Count ?? 0,
+                    FallbackCount = h?.TodayItemIds?.Count ?? 0,
                     CooldownTrackedCount = h?.RecentKeys?.Count ?? 0,
                     PerUserCount = h?.UserPicks?.Count ?? 0,
+                    PerUserLlmCount = h?.UserPicks?.Values.Count(s => s != null && s.UsedLlm) ?? 0,
                 });
             }
 

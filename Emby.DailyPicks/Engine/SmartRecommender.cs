@@ -137,7 +137,8 @@ namespace Emby.DailyPicks.Engine
             Random rng,
             ExternalContextInfo externalContext = null,
             DateTime? todayLocalOverride = null,
-            TfIdfCorpus sharedCorpus = null)
+            TfIdfCorpus sharedCorpus = null,
+            string targetUserId = null)
         {
             if (activePool == null || activePool.Count == 0 || targetCount <= 0)
             {
@@ -188,21 +189,11 @@ namespace Emby.DailyPicks.Engine
                 vectors = BuildTfIdfVectors(allItemsById, includeRegion: rich && !isAdult);
             }
 
-            // 2. Normalize user IDs & partition interactions
-            var targetSingleUid = NormalizeUserId(rule.ProfileUserId);
-            var coupleUids = SelectionEngine.ParseCsvSet(rule.CoupleUserIds)
-                .Select(NormalizeUserId)
-                .Where(u => !string.IsNullOrEmpty(u))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            var isCoupleMode = coupleUids.Count >= 2;
-            var isSingleUser = !isCoupleMode && !string.IsNullOrEmpty(targetSingleUid);
+            // 2. Normalize target user ID & partition interactions
+            var targetSingleUid = NormalizeUserId(targetUserId);
+            var isSingleUser = !string.IsNullOrEmpty(targetSingleUid);
             var targetUids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (isCoupleMode)
-            {
-                foreach (var cu in coupleUids) targetUids.Add(cu);
-            }
-            else if (isSingleUser)
+            if (isSingleUser)
             {
                 targetUids.Add(targetSingleUid);
             }
@@ -249,48 +240,16 @@ namespace Emby.DailyPicks.Engine
                     .Where(x => x.Played || x.PlayCount > 0 || x.IsExternalWatched)
                     .Select(x => x.ItemInternalId));
 
-            // In Couple Mode, exclude items already played by ANY member BEFORE CF & P5-P95/quantile stats!
-            if (isCoupleMode && targetPlayedIds.Count > 0)
-            {
-                workingPool = workingPool
-                    .Where(it => !targetPlayedIds.Contains(it.InternalId) || it.IsNostalgiaRewatch || it.IsUpgradeRewatch)
-                    .ToList();
-                if (workingPool.Count == 0) return new List<CandidateItem>();
-                activePoolIds = new HashSet<long>(workingPool.Select(it => it.InternalId));
-            }
-
-            // 3. Profiles (Taste + Off-Library External Profile, Couple Overlap, Negative with Bayesian shrinkage, Post-Binge, Seasonal Memory, Embeddings)
-            var profileVec = BuildUserTasteProfile(positiveInteractions, vectors, isCoupleMode ? string.Empty : targetSingleUid, nowUtc);
-            if (!isCoupleMode && externalContext?.ExternalUserProfiles != null && externalContext.ExternalUserProfiles.Count > 0)
+            // 3. Profiles (Taste + Off-Library External Profile, Negative with Bayesian shrinkage, Post-Binge, Seasonal Memory, Embeddings)
+            var profileVec = BuildUserTasteProfile(positiveInteractions, vectors, targetSingleUid, nowUtc);
+            if (externalContext?.ExternalUserProfiles != null && externalContext.ExternalUserProfiles.Count > 0)
             {
                 profileVec = BlendExternalPositiveProfiles(profileVec, targetInteractions.Count, externalContext.ExternalUserProfiles, targetUids);
             }
             var hasTasteProfile = profileVec.Count > 0;
 
-            var coupleProfiles = new List<Dictionary<string, double>>();
-            if (isCoupleMode)
-            {
-                foreach (var cuid in coupleUids)
-                {
-                    var cv = BuildUserTasteProfile(positiveInteractions, vectors, cuid, nowUtc);
-                    if (externalContext?.ExternalUserProfiles != null &&
-                        externalContext.ExternalUserProfiles.TryGetValue(cuid, out var extC))
-                    {
-                        var localCnt = positiveInteractions.Count(x => string.Equals(x.UserId, cuid, StringComparison.OrdinalIgnoreCase));
-                        cv = BlendSingleExternalProfile(cv, localCnt, extC.PositiveFeatures, extC.PositiveSampleCount);
-                    }
-                    if (cv.Count > 0) coupleProfiles.Add(cv);
-                }
-
-                if (coupleProfiles.Count == 1)
-                {
-                    profileVec = coupleProfiles[0];
-                    hasTasteProfile = true;
-                }
-            }
-
             var (negProfileVec, negSampleCount) = rich
-                ? BuildNegativeProfile(abandonedInteractions, vectors, isCoupleMode ? null : targetSingleUid, coupleUids)
+                ? BuildNegativeProfile(abandonedInteractions, vectors, targetSingleUid)
                 : (EmptyVec, 0);
             if (rich && externalContext?.ExternalUserProfiles != null && externalContext.ExternalUserProfiles.Count > 0)
             {
@@ -341,14 +300,7 @@ namespace Emby.DailyPicks.Engine
             {
                 if (!isAdult)
                 {
-                    var franchisePlayed = targetPlayedIds;
-                    if (isCoupleMode)
-                    {
-                        // In Couple Mode, only advance franchise continuity when ALL couple members have finished the previous part (including external watches)
-                        franchisePlayed = ComputeCoupleIntersectionPlayedIds(targetAllUserInteractions, coupleUids);
-                    }
-
-                    ComputeFranchiseContinuity(allItemsById.Values, franchisePlayed, isSingleUser || isCoupleMode, franchiseNextIds, franchiseSpoilerIds);
+                    ComputeFranchiseContinuity(allItemsById.Values, targetPlayedIds, isSingleUser, franchiseNextIds, franchiseSpoilerIds);
                 }
 
                 ComputeCreatorAffinityAndMilestones(
@@ -464,27 +416,6 @@ namespace Emby.DailyPicks.Engine
                 }
             }
 
-            // Couple mode mature-rating tolerance check (avoid awkward R/NC-17 picks unless couple regularly watches them)
-            var coupleAvoidMature = false;
-            if (isCoupleMode && !isAdult && targetInteractions.Count >= 6)
-            {
-                var ratedCount = 0;
-                var matureCount = 0;
-                foreach (var x in targetInteractions)
-                {
-                    if (allItemsById.TryGetValue(x.ItemInternalId, out var cit) && !string.IsNullOrWhiteSpace(cit.OfficialRating))
-                    {
-                        ratedCount++;
-                        if (cit.IsMatureRating) matureCount++;
-                    }
-                }
-
-                if (ratedCount >= 4 && ((double)matureCount / ratedCount) < 0.15)
-                {
-                    coupleAvoidMature = true;
-                }
-            }
-
             var activeImpressions = externalContext?.ActiveImpressionCounts;
 
             // 7. Pre-compute Bayesian effective ratings & robust P5-P95 affinity scale
@@ -510,21 +441,7 @@ namespace Emby.DailyPicks.Engine
                 effRatings[i] = eff;
 
                 vectors.TryGetValue(it.InternalId, out var vec);
-                if (isCoupleMode && coupleProfiles.Count >= 2 && vec != null)
-                {
-                    // Nash social welfare: geometric mean across all couple/family members
-                    var prod = 1.0;
-                    foreach (var cp in coupleProfiles)
-                    {
-                        prod *= Math.Max(0.01, Dot(vec, cp));
-                    }
-
-                    rawTasteArr[i] = Math.Pow(prod, 1.0 / coupleProfiles.Count);
-                }
-                else
-                {
-                    rawTasteArr[i] = (hasTasteProfile && vec != null) ? Dot(vec, profileVec) : 0.0;
-                }
+                rawTasteArr[i] = (hasTasteProfile && vec != null) ? Dot(vec, profileVec) : 0.0;
             }
 
             var sortedEff = effRatings.OrderBy(v => v).ToList();
@@ -552,7 +469,7 @@ namespace Emby.DailyPicks.Engine
                 var item = workingPool[i];
                 vectors.TryGetValue(item.InternalId, out var vec);
                 var rawTaste = rawTasteArr[i];
-                var normTaste = (hasTasteProfile || coupleProfiles.Count >= 2)
+                var normTaste = hasTasteProfile
                     ? Clamp01((rawTaste - tasteP5) / tasteSpan)
                     : 0.0;
 
@@ -917,11 +834,6 @@ namespace Emby.DailyPicks.Engine
                             ctxPos += 0.14;
                             item.SignalHits.Add(new SignalHit { Code = "chinese_audio", Family = SignalFamily.Context, Delta = 0.14, Label = "含国语/粤语配音" });
                         }
-
-                        if (coupleAvoidMature && item.IsMatureRating)
-                        {
-                            ctxNeg += 0.06;
-                        }
                     }
 
                     // Cast/Director/Actress birthday works for ALL archetypes
@@ -1078,11 +990,11 @@ namespace Emby.DailyPicks.Engine
                 var affinityExtra = Math.Min(0.22, peerSemanticBonus) + promptSemanticBonus;
 
                 double exploitRel;
-                if ((hasTasteProfile || coupleProfiles.Count >= 2) && hasCf)
+                if (hasTasteProfile && hasCf)
                 {
                     exploitRel = 0.36 * normTaste + 0.24 * cf + 0.22 * quality + 0.08 * jitter + affinityExtra + continuityDelta + contextDelta - negPenalty;
                 }
-                else if (hasTasteProfile || coupleProfiles.Count >= 2)
+                else if (hasTasteProfile)
                 {
                     exploitRel = 0.48 * normTaste + 0.32 * quality + 0.08 * jitter + affinityExtra + continuityDelta + contextDelta - negPenalty;
                 }
@@ -1809,21 +1721,18 @@ namespace Emby.DailyPicks.Engine
         private static (Dictionary<string, double> Vector, int SampleCount) BuildNegativeProfile(
             List<UserInteraction> abandoned,
             Dictionary<long, Dictionary<string, double>> vectors,
-            string normalizedProfileUserId,
-            List<string> coupleUids)
+            string normalizedProfileUserId)
         {
             var profile = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             if (abandoned == null || abandoned.Count == 0) return (profile, 0);
 
             var targetSingleUser = !string.IsNullOrWhiteSpace(normalizedProfileUserId);
-            var isCouple = coupleUids != null && coupleUids.Count >= 2;
             var perUserCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var matched = new List<UserInteraction>();
 
             foreach (var x in abandoned)
             {
-                if (isCouple && !coupleUids.Contains(x.UserId, StringComparer.OrdinalIgnoreCase)) continue;
-                if (!isCouple && targetSingleUser && !string.Equals(x.UserId, normalizedProfileUserId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (targetSingleUser && !string.Equals(x.UserId, normalizedProfileUserId, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!vectors.ContainsKey(x.ItemInternalId)) continue;
                 matched.Add(x);
                 perUserCount[x.UserId] = perUserCount.TryGetValue(x.UserId, out var c) ? c + 1 : 1;
@@ -1831,7 +1740,7 @@ namespace Emby.DailyPicks.Engine
 
             foreach (var x in matched)
             {
-                var scale = (targetSingleUser || isCouple) ? 1.0 : (1.0 / Math.Sqrt(Math.Max(1.0, perUserCount[x.UserId])));
+                var scale = targetSingleUser ? 1.0 : (1.0 / Math.Sqrt(Math.Max(1.0, perUserCount[x.UserId])));
                 var ratingMult = x.ExternalRating == 1 ? 1.40 : (x.ExternalRating == 2 ? 0.85 : 1.0);
                 var effScale = scale * ratingMult;
                 foreach (var kv in vectors[x.ItemInternalId])
@@ -1925,31 +1834,6 @@ namespace Emby.DailyPicks.Engine
             }
 
             return NormalizeVector(profile);
-        }
-
-        private static HashSet<long> ComputeCoupleIntersectionPlayedIds(
-            List<UserInteraction> targetInteractions,
-            List<string> coupleUids)
-        {
-            if (coupleUids == null || coupleUids.Count == 0) return new HashSet<long>();
-            var playedByUid = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var u in coupleUids) playedByUid[u] = new HashSet<long>();
-            foreach (var x in targetInteractions)
-            {
-                if ((x.Played || x.PlayCount > 0 || x.IsExternalWatched) && playedByUid.TryGetValue(x.UserId, out var set))
-                {
-                    set.Add(x.ItemInternalId);
-                }
-            }
-
-            HashSet<long> shared = null;
-            foreach (var set in playedByUid.Values)
-            {
-                if (shared == null) shared = new HashSet<long>(set);
-                else shared.IntersectWith(set);
-            }
-
-            return shared ?? new HashSet<long>();
         }
 
         /// <summary>

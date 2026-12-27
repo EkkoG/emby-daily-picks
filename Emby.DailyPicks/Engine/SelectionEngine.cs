@@ -286,11 +286,7 @@ namespace Emby.DailyPicks.Engine
     {
         public string LastDate { get; set; } = string.Empty;
         public string LastUpdatedUtc { get; set; } = string.Empty;
-        public string LastTargetId { get; set; } = string.Empty;
         public string ConfigFingerprint { get; set; } = string.Empty;
-        public string LastTheme { get; set; } = string.Empty;
-        public string LastEditorial { get; set; } = string.Empty;
-        public bool ManagedOverviewWritten { get; set; }
         public List<long> TodayItemIds { get; set; } = new List<long>();
         public Dictionary<string, string> RecentKeys { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, ImpressionRecord> Impressions { get; set; } = new Dictionary<string, ImpressionRecord>(StringComparer.OrdinalIgnoreCase);
@@ -336,7 +332,6 @@ namespace Emby.DailyPicks.Engine
             if (rule == null) return string.Empty;
             var raw = string.Join("|", new[]
             {
-                (rule.OutputType ?? "").Trim(),
                 (rule.MediaTypes ?? "").Trim(),
                 (rule.LibraryIds ?? "").Trim(),
                 (rule.LibraryArchetype ?? "Auto").Trim(),
@@ -348,19 +343,14 @@ namespace Emby.DailyPicks.Engine
                 (rule.IncludeTags ?? "").Trim(),
                 (rule.ExcludeTags ?? "").Trim(),
                 (rule.BoostTags ?? "").Trim(),
-                (rule.ExcludePlayedForUserId ?? "").Trim(),
                 rule.Count.ToString(CultureInfo.InvariantCulture),
                 rule.MaxPerLeadPerson.ToString(CultureInfo.InvariantCulture),
                 (rule.SelectionMode ?? "").Trim(),
-                (rule.ProfileUserId ?? "").Trim(),
-                (rule.CoupleUserIds ?? "").Trim(),
                 rule.MovieRatioPercent.ToString(CultureInfo.InvariantCulture),
                 rule.DiversityStrength.ToString("0.###", CultureInfo.InvariantCulture),
                 rule.ExplorationPercent.ToString(CultureInfo.InvariantCulture),
                 rule.UseLlm ? "1" : "0",
                 (rule.CuratorPrompt ?? "").Trim(),
-                rule.EnablePerUserPicks ? "1" : "0",
-                rule.EnablePerUserLlm ? "1" : "0",
                 rule.EnableRichDimensions ? "1" : "0",
                 rule.AllowNostalgiaRewatch ? "1" : "0",
                 rule.DedupByWork ? "1" : "0",
@@ -385,7 +375,9 @@ namespace Emby.DailyPicks.Engine
             IReadOnlyList<UserInteraction> interactions = null,
             ExternalContextInfo externalContext = null,
             DateTime? nowUtcOverride = null,
-            TfIdfCorpus sharedCorpus = null)
+            TfIdfCorpus sharedCorpus = null,
+            string targetUserId = null,
+            bool excludePlayedItems = false)
         {
             if (rule == null)
             {
@@ -453,7 +445,7 @@ namespace Emby.DailyPicks.Engine
             var mediaTypesTrimmed = (rule.MediaTypes ?? "Movie").Trim();
             var allowMovies = !string.Equals(mediaTypesTrimmed, "Series", StringComparison.OrdinalIgnoreCase);
             var allowSeries = !string.Equals(mediaTypesTrimmed, "Movie", StringComparison.OrdinalIgnoreCase);
-            var filterPlayed = !string.IsNullOrWhiteSpace(rule.ExcludePlayedForUserId);
+            var filterPlayed = excludePlayedItems;
 
             var filtered = new List<CandidateItem>();
             if (candidates != null)
@@ -516,24 +508,6 @@ namespace Emby.DailyPicks.Engine
                 }
             }
 
-            // Build couple-watched exclusion set when Couple Mode is active (prevents top-up from re-injecting watched items)
-            var coupleUids = new HashSet<string>(
-                ParseCsvSet(rule.CoupleUserIds)
-                    .Select(u => u.Replace("-", string.Empty).ToLowerInvariant())
-                    .Where(u => !string.IsNullOrEmpty(u)),
-                StringComparer.OrdinalIgnoreCase);
-            HashSet<long> couplePlayedIds = null;
-            if (coupleUids.Count >= 2 && interactions != null && interactions.Count > 0)
-            {
-                couplePlayedIds = new HashSet<long>();
-                foreach (var inter in interactions)
-                {
-                    if (inter == null || !(inter.Played || inter.PlayCount > 0 || inter.IsExternalWatched) || string.IsNullOrWhiteSpace(inter.UserId)) continue;
-                    var normUid = inter.UserId.Trim().Replace("-", string.Empty).ToLowerInvariant();
-                    if (coupleUids.Contains(normUid)) couplePlayedIds.Add(inter.ItemInternalId);
-                }
-            }
-
             var isMixed = string.Equals(mediaTypesTrimmed, "Both", StringComparison.OrdinalIgnoreCase);
             var moviePct = Math.Max(0, Math.Min(100, rule.MovieRatioPercent));
             var enforceMedia = isMixed && moviePct > 0 && moviePct < 100;
@@ -558,7 +532,7 @@ namespace Emby.DailyPicks.Engine
                 {
                     var freshIds = new HashSet<long>(freshPool.Select(x => x.InternalId));
                     var cooledOrdered = eligible
-                        .Where(x => !freshIds.Contains(x.InternalId) && (couplePlayedIds == null || !couplePlayedIds.Contains(x.InternalId)))
+                        .Where(x => !freshIds.Contains(x.InternalId))
                         .OrderBy(x => recentKeys.TryGetValue(GetEffectiveKey(x), out var d) ? d : "0000-00-00", StringComparer.Ordinal)
                         .ThenByDescending(x => x.CommunityRating ?? 0.0);
                     foreach (var cooled in cooledOrdered)
@@ -583,7 +557,7 @@ namespace Emby.DailyPicks.Engine
             // 5. Compute RNG seed
             var seed = customSeed ?? (forceRotate
                 ? Guid.NewGuid().GetHashCode()
-                : ComputeStableSeed($"{todayStr}|{rule.Id}|{rule.Name}"));
+                : ComputeStableSeed($"{todayStr}|{rule.Id}|{rule.Name}|{targetUserId ?? string.Empty}"));
             var rng = new Random(seed);
 
             // 6. Select items according to SelectionMode
@@ -591,7 +565,7 @@ namespace Emby.DailyPicks.Engine
             var primaryTarget = Math.Min(targetCount, primaryPool.Count);
             List<CandidateItem> picked = RunModeSelection(
                 mode, rule, primaryPool, profileContextItems ?? candidates, interactions, boostTags,
-                primaryTarget, maxPerLead, localDate, nowUtc, rng, externalContext, sharedCorpus);
+                primaryTarget, maxPerLead, localDate, nowUtc, rng, externalContext, sharedCorpus, targetUserId);
 
             // 7. If still under targetCount, top up from remaining eligible items sorted by OLDEST picked date first
             if (picked.Count < targetCount && eligible.Count > picked.Count)
@@ -614,8 +588,7 @@ namespace Emby.DailyPicks.Engine
 
                 var extras = eligible
                     .Where(x => !pickedIds.Contains(x.InternalId)
-                                && (!rule.DedupByWork || !pickedKeys.Contains(GetEffectiveKey(x)))
-                                && (couplePlayedIds == null || !couplePlayedIds.Contains(x.InternalId)))
+                                && (!rule.DedupByWork || !pickedKeys.Contains(GetEffectiveKey(x))))
                     .OrderBy(x => recentKeys.TryGetValue(GetEffectiveKey(x), out var d) ? d : "0000-00-00", StringComparer.Ordinal)
                     .ThenByDescending(x => x.EffectiveRating ?? SmartRecommender.ComputeBayesianRating(x, poolMean))
                     .ToList();
@@ -669,19 +642,14 @@ namespace Emby.DailyPicks.Engine
             {
                 LastDate = todayStr,
                 LastUpdatedUtc = nowUtc.ToString("o", CultureInfo.InvariantCulture),
-                LastTargetId = history.LastTargetId,
                 ConfigFingerprint = fingerprint,
-                ManagedOverviewWritten = history.ManagedOverviewWritten,
                 TodayItemIds = picked.Select(p => p.InternalId).ToList(),
                 RecentKeys = recentKeys,
                 Impressions = history.Impressions,
                 UserPicks = history.UserPicks,
             };
 
-            var toolBasePool = freshPool.Count >= Math.Min(targetCount, 10) ? freshPool : eligible;
-            var toolEligiblePool = (couplePlayedIds != null && couplePlayedIds.Count > 0)
-                ? toolBasePool.Where(c => !couplePlayedIds.Contains(c.InternalId)).ToList()
-                : toolBasePool;
+            var toolEligiblePool = freshPool.Count >= Math.Min(targetCount, 10) ? freshPool : eligible;
 
             return new SelectionResult
             {
@@ -707,7 +675,8 @@ namespace Emby.DailyPicks.Engine
             DateTime nowUtc,
             Random rng,
             ExternalContextInfo externalContext,
-            TfIdfCorpus sharedCorpus)
+            TfIdfCorpus sharedCorpus,
+            string targetUserId)
         {
             if (pool.Count == 0 || targetCount <= 0) return new List<CandidateItem>();
 
@@ -725,7 +694,8 @@ namespace Emby.DailyPicks.Engine
                     rng,
                     externalContext,
                     todayLocal,
-                    sharedCorpus);
+                    sharedCorpus,
+                    targetUserId);
             }
 
             if (string.Equals(mode, "Random", StringComparison.OrdinalIgnoreCase))
@@ -987,11 +957,7 @@ namespace Emby.DailyPicks.Engine
             {
                 LastDate = src.LastDate ?? string.Empty,
                 LastUpdatedUtc = src.LastUpdatedUtc ?? string.Empty,
-                LastTargetId = src.LastTargetId ?? string.Empty,
                 ConfigFingerprint = src.ConfigFingerprint ?? string.Empty,
-                LastTheme = src.LastTheme ?? string.Empty,
-                LastEditorial = src.LastEditorial ?? string.Empty,
-                ManagedOverviewWritten = src.ManagedOverviewWritten,
                 TodayItemIds = src.TodayItemIds != null ? new List<long>(src.TodayItemIds) : new List<long>(),
                 RecentKeys = src.RecentKeys != null
                     ? new Dictionary<string, string>(src.RecentKeys, StringComparer.OrdinalIgnoreCase)

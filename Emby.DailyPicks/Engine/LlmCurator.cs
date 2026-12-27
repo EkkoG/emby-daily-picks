@@ -262,9 +262,8 @@ namespace Emby.DailyPicks.Engine
             ExternalContextInfo externalContext,
             IReadOnlyCollection<string> scopedUserIds)
         {
-            // Collective / shared BoxSet rules (scopedUserIds == null) MUST NOT leak individual users' personal
-            // Douban dislikes, wishlists, comments, or custom tags; collective BoxSets already receive anonymized
-            // in-library peer_douban_high_star signals. Non-null empty collection also fails closed.
+            // Non-scoped calls (scopedUserIds == null) and empty scopes fail closed so individual users' personal
+            // Douban dislikes, wishlists, comments, or custom tags are never leaked across users.
             if (scopedUserIds == null) return;
             var map = externalContext?.ExternalUserProfiles;
             if (map == null || map.Count == 0) return;
@@ -690,50 +689,6 @@ namespace Emby.DailyPicks.Engine
             }
 
             return string.Empty;
-        }
-
-        public static string FormatBoxSetOverview(
-            DateTime todayLocal,
-            string theme,
-            string editorial,
-            IReadOnlyList<CandidateItem> selected,
-            Dictionary<long, string> reasonsById)
-        {
-            var sb = new StringBuilder();
-            var dateStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            if (!string.IsNullOrWhiteSpace(theme))
-            {
-                sb.AppendLine($"📅 {dateStr} 今日策展 · 「{theme.Trim()}」");
-            }
-            else
-            {
-                sb.AppendLine($"📅 {dateStr} AI 每日策展");
-            }
-
-            if (!string.IsNullOrWhiteSpace(editorial))
-            {
-                sb.AppendLine();
-                sb.AppendLine(editorial.Trim());
-            }
-
-            if (selected != null && reasonsById != null && reasonsById.Count > 0)
-            {
-                var highlights = selected
-                    .Where(it => reasonsById.TryGetValue(it.InternalId, out var r) && !string.IsNullOrWhiteSpace(r))
-                    .Take(6)
-                    .ToList();
-                if (highlights.Count > 0)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine("✨ 精选导读：");
-                    foreach (var it in highlights)
-                    {
-                        sb.AppendLine($"• 《{TrimSnippet(it.Name, 32)}》— {reasonsById[it.InternalId]}");
-                    }
-                }
-            }
-
-            return sb.ToString().Trim();
         }
 
         internal static string TrimSnippet(string s, int maxLen)

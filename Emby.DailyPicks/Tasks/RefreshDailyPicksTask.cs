@@ -3,10 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Emby.DailyPicks.Services;
-using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Controller.Playlists;
-using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Serialization;
@@ -20,25 +17,19 @@ namespace Emby.DailyPicks.Tasks
 
         public RefreshDailyPicksTask(
             ILibraryManager libraryManager,
-            ICollectionManager collectionManager,
-            IPlaylistManager playlistManager,
             IUserManager userManager,
             IUserDataManager userDataManager,
             IJsonSerializer jsonSerializer,
             ILogManager logManager,
-            IActivityManager activityManager,
-            IProviderManager providerManager)
+            IActivityManager activityManager)
         {
             _service = new DailyPicksService(
                 libraryManager,
-                collectionManager,
-                playlistManager,
                 userManager,
                 userDataManager,
                 jsonSerializer,
                 logManager,
-                activityManager,
-                providerManager);
+                activityManager);
         }
 
         public string Name => "Refresh Daily Picks";
@@ -46,7 +37,7 @@ namespace Emby.DailyPicks.Tasks
         public string Key => "EmbyDailyPicksRefresh";
 
         public string Description =>
-            "按每日精选规则自动轮换并同步 Emby 合集 / 播放列表（当日已刷新过的规则会自动跳过，保留防重冷却记录）。";
+            "按每日推荐规则为每位成员自动生成首页「为你推荐」（当日已刷新过的规则会自动跳过，保留防重冷却记录）。";
 
         public string Category => "Daily Picks";
 
@@ -74,25 +65,19 @@ namespace Emby.DailyPicks.Tasks
 
         public ForceRotateDailyPicksTask(
             ILibraryManager libraryManager,
-            ICollectionManager collectionManager,
-            IPlaylistManager playlistManager,
             IUserManager userManager,
             IUserDataManager userDataManager,
             IJsonSerializer jsonSerializer,
             ILogManager logManager,
-            IActivityManager activityManager,
-            IProviderManager providerManager)
+            IActivityManager activityManager)
         {
             _service = new DailyPicksService(
                 libraryManager,
-                collectionManager,
-                playlistManager,
                 userManager,
                 userDataManager,
                 jsonSerializer,
                 logManager,
-                activityManager,
-                providerManager);
+                activityManager);
         }
 
         public string Name => "Force Rotate Daily Picks";
@@ -100,7 +85,7 @@ namespace Emby.DailyPicks.Tasks
         public string Key => "EmbyDailyPicksForceRotate";
 
         public string Description =>
-            "忽略当日已刷新状态，立即为所有已启用的每日精选规则强制换一批新内容。";
+            "忽略当日已刷新状态，立即为所有已启用的推荐规则重新生成新一批片单。";
 
         public string Category => "Daily Picks";
 

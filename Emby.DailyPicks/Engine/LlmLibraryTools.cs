@@ -42,6 +42,7 @@ namespace Emby.DailyPicks.Engine
         private readonly Dictionary<long, float[]> _itemEmbeddings;
         private readonly string _discoveryBoostTag;
         private readonly List<ExternalUserProfileData> _scopedExternalProfiles;
+        private readonly string _previousTheme;
         private readonly bool _allowPersonalComments;
         private readonly HashSet<long> _scopedPlayedIds;
         private readonly HashSet<long> _discoveredIds = new HashSet<long>();
@@ -60,8 +61,10 @@ namespace Emby.DailyPicks.Engine
             TfIdfCorpus sharedCorpus = null,
             Dictionary<long, float[]> itemEmbeddings = null,
             string discoveryBoostTag = null,
-            IReadOnlyList<ExternalUserProfileData> scopedExternalProfiles = null)
+            IReadOnlyList<ExternalUserProfileData> scopedExternalProfiles = null,
+            string previousTheme = null)
         {
+            _previousTheme = previousTheme ?? string.Empty;
             // Deduplicate by InternalId and let scored recalledCandidates overwrite unscored originals
             // so SignalHits, EffectiveRating, and IsLowVoteOutlier are preserved in get_item_detail & search_library.
             _eligibleById = new Dictionary<long, CandidateItem>();
@@ -774,7 +777,7 @@ namespace Emby.DailyPicks.Engine
             var sb = new StringBuilder(approxLen + 64);
             sb.Append('{');
             sb.Append($"\"last_date\":{LlmCurator.JsonString(_prevHistory.LastDate ?? string.Empty)},");
-            sb.Append($"\"last_theme\":{LlmCurator.JsonString(CleanSnippet(_prevHistory.LastTheme, 40))},");
+            sb.Append($"\"last_theme\":{LlmCurator.JsonString(CleanSnippet(_previousTheme, 40))},");
             sb.Append($"\"days\":{days},");
             sb.Append($"\"count\":{itemJsons.Count},");
             sb.Append("\"items\":[");

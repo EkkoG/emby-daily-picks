@@ -258,11 +258,7 @@ namespace Emby.DailyPicks.Services
             {
                 LastDate = src.LastDate ?? string.Empty,
                 LastUpdatedUtc = src.LastUpdatedUtc ?? string.Empty,
-                LastTargetId = src.LastTargetId ?? string.Empty,
                 ConfigFingerprint = src.ConfigFingerprint ?? string.Empty,
-                LastTheme = src.LastTheme ?? string.Empty,
-                LastEditorial = src.LastEditorial ?? string.Empty,
-                ManagedOverviewWritten = src.ManagedOverviewWritten,
                 TodayItemIds = src.TodayItemIds != null ? new List<long>(src.TodayItemIds) : new List<long>(),
                 RecentKeys = src.RecentKeys != null
                     ? new Dictionary<string, string>(src.RecentKeys, StringComparer.OrdinalIgnoreCase)

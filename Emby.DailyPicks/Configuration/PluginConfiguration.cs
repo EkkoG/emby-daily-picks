@@ -98,7 +98,7 @@ namespace Emby.DailyPicks.Configuration
 
         /// <summary>
         /// OpenAI-compatible base URL, e.g. "https://api.openai.com", "https://api.deepseek.com",
-        /// "http://10.10.0.11:8080", or "http://127.0.0.1:11434" (Ollama).
+        /// "http://192.0.2.10:8080", or "http://127.0.0.1:11434" (Ollama).
         /// </summary>
         public string ApiBaseUrl { get; set; } = string.Empty;
 
@@ -144,24 +144,14 @@ namespace Emby.DailyPicks.Configuration
         public bool Enabled { get; set; } = true;
 
         /// <summary>
-        /// Display name and target BoxSet / Playlist name in Emby.
+        /// Rule display name (also accepted by /DailyPicks/UserPicks?RuleId=...).
         /// </summary>
-        public string Name { get; set; } = "每日精选";
-
-        /// <summary>
-        /// "BoxSet", "Playlist", or "VirtualOnly" (no Emby container created; serves /DailyPicks/UserPicks).
-        /// </summary>
-        public string OutputType { get; set; } = "BoxSet";
-
-        /// <summary>
-        /// Optional Emby User ID owning the playlist (empty = first admin user).
-        /// </summary>
-        public string PlaylistUserId { get; set; } = string.Empty;
+        public string Name { get; set; } = "为你推荐";
 
         /// <summary>
         /// "Movie", "Series", or "Both".
         /// </summary>
-        public string MediaTypes { get; set; } = "Movie";
+        public string MediaTypes { get; set; } = "Both";
 
         /// <summary>
         /// Comma-separated Emby Library (VirtualFolder) IDs. Empty = all libraries.
@@ -216,19 +206,14 @@ namespace Emby.DailyPicks.Configuration
         public string BoostTags { get; set; } = string.Empty;
 
         /// <summary>
-        /// Optional Emby User ID to exclude already-played items. Empty = shared/no played filter.
-        /// </summary>
-        public string ExcludePlayedForUserId { get; set; } = string.Empty;
-
-        /// <summary>
-        /// Number of items to pick per batch.
+        /// Number of items to pick per user per day.
         /// </summary>
         public int Count { get; set; } = 30;
 
         /// <summary>
         /// Days before an already-picked item can be picked again. 0 = no cooldown.
         /// </summary>
-        public int CooldownDays { get; set; } = 30;
+        public int CooldownDays { get; set; } = 20;
 
         /// <summary>
         /// Max items sharing the same lead actor/director in one batch. 0 = unlimited.
@@ -239,18 +224,6 @@ namespace Emby.DailyPicks.Configuration
         /// "SmartTaste", "Balanced", "Random", or "TopRated".
         /// </summary>
         public string SelectionMode { get; set; } = "SmartTaste";
-
-        /// <summary>
-        /// Optional Emby User ID whose personal watch/favorite history drives SmartTaste profile.
-        /// Empty = aggregate collective taste across all users on the server.
-        /// </summary>
-        public string ProfileUserId { get; set; } = string.Empty;
-
-        /// <summary>
-        /// Optional comma-separated Emby User IDs (2+ users) for Couple / Family Golden Overlap mode:
-        /// scores unwatched items by Nash social welfare sqrt(u1 * u2) across all listed users.
-        /// </summary>
-        public string CoupleUserIds { get; set; } = string.Empty;
 
         /// <summary>
         /// Target percentage of Movies (0-100) when MediaTypes == "Both".
@@ -269,7 +242,7 @@ namespace Emby.DailyPicks.Configuration
         public int ExplorationPercent { get; set; } = 25;
 
         /// <summary>
-        /// Enable LLM semantic reranking and daily editorial blurb for this rule (requires global LLM settings).
+        /// Enable LLM semantic reranking for each active user's personalized picks (requires global LLM settings).
         /// </summary>
         public bool UseLlm { get; set; } = false;
 
@@ -279,22 +252,7 @@ namespace Emby.DailyPicks.Configuration
         public string CuratorPrompt { get; set; } = string.Empty;
 
         /// <summary>
-        /// When OutputType == BoxSet and UseLlm == true, write today's LLM theme &amp; editorial blurb into BoxSet.Overview.
-        /// </summary>
-        public bool WriteBoxSetOverview { get; set; } = true;
-
-        /// <summary>
-        /// Compute zero-pollution per-user personalized SmartTaste picks (stored in plugin cache and served via /DailyPicks/UserPicks).
-        /// </summary>
-        public bool EnablePerUserPicks { get; set; } = false;
-
-        /// <summary>
-        /// Also apply LLM semantic reranking to each active user's personalized picks when UseLlm &amp; EnablePerUserPicks are enabled.
-        /// </summary>
-        public bool EnablePerUserLlm { get; set; } = true;
-
-        /// <summary>
-        /// Enable v6.0 rich curation dimensions (4-family soft-saturated scoring, holidays/festivals/weather/TMDB/IMDb,
+        /// Enable rich curation dimensions (4-family soft-saturated scoring, holidays/festivals/weather/TMDB/IMDb,
         /// franchise guard, finale push, binge-fatigue palette cleanser, runtime budget, bridge films, taste twin, etc.).
         /// </summary>
         public bool EnableRichDimensions { get; set; } = true;

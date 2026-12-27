@@ -63,9 +63,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             return Object.assign({
                 Id: genUniqueId(),
                 Enabled: true,
-                Name: '今日推荐',
-                OutputType: 'BoxSet',
-                PlaylistUserId: '',
+                Name: '为你推荐',
                 MediaTypes: 'Both',
                 LibraryIds: '',
                 LibraryArchetype: 'Auto',
@@ -77,21 +75,15 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 IncludeTags: '',
                 ExcludeTags: '',
                 BoostTags: '',
-                ExcludePlayedForUserId: '',
                 Count: 30,
                 CooldownDays: 20,
                 MaxPerLeadPerson: 1,
                 SelectionMode: 'SmartTaste',
-                ProfileUserId: '',
-                CoupleUserIds: '',
                 MovieRatioPercent: 50,
                 DiversityStrength: 0.35,
                 ExplorationPercent: 25,
                 UseLlm: false,
                 CuratorPrompt: '',
-                WriteBoxSetOverview: true,
-                EnablePerUserPicks: false,
-                EnablePerUserLlm: true,
                 EnableRichDimensions: true,
                 AllowNostalgiaRewatch: true,
                 DedupByWork: true,
@@ -218,38 +210,15 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         }
 
         function syncRuleEditorVisibility() {
-            var outType = view.querySelector('#fOutputType').value || 'BoxSet';
             var mediaType = view.querySelector('#fMediaTypes').value || 'Both';
             var mode = view.querySelector('#fSelectionMode').value || 'SmartTaste';
             var useLlm = !!view.querySelector('#fUseLlm').checked;
-            var isVirtualOnly = outType === 'VirtualOnly';
-            var perUserCb = view.querySelector('#fEnablePerUser');
 
-            view.querySelector('#fPlaylistUserWrap').style.display = outType === 'Playlist' ? '' : 'none';
             view.querySelector('#fMovieRatioWrap').style.display = mediaType === 'Both' ? '' : 'none';
-            view.querySelector('#fSharedScopeCard').style.display = isVirtualOnly ? 'none' : 'block';
-            var smartOn = mode === 'SmartTaste';
-            view.querySelector('#fProfileUserWrap').style.display = smartOn ? '' : 'none';
-            view.querySelector('#fCoupleSectionWrap').style.display = smartOn ? 'block' : 'none';
-
-            // LLM sub-options & global LLM warning
             view.querySelector('#fLlmSubOptions').style.display = useLlm ? 'block' : 'none';
-            view.querySelector('#fWriteOverviewWrap').style.display = outType === 'BoxSet' ? 'block' : 'none';
             var globalLlmOn = !!(currentConfig.Llm && currentConfig.Llm.Enabled);
             view.querySelector('#fLlmGlobalWarn').style.display = (useLlm && !globalLlmOn) ? 'block' : 'none';
-
-            // Per-user picks: auto-enabled in VirtualOnly mode
-            if (isVirtualOnly) {
-                perUserCb.checked = true;
-                perUserCb.disabled = true;
-                view.querySelector('#fVirtualOnlyHint').style.display = 'block';
-            } else {
-                perUserCb.disabled = false;
-                view.querySelector('#fVirtualOnlyHint').style.display = 'none';
-            }
-            var perUserOn = isVirtualOnly || !!perUserCb.checked;
-            view.querySelector('#fPerUserSubOptions').style.display = perUserOn ? 'block' : 'none';
-            view.querySelector('#fSmartOptionsBox').style.display = (smartOn || perUserOn) ? 'block' : 'none';
+            view.querySelector('#fSmartOptionsBox').style.display = mode === 'SmartTaste' ? 'block' : 'none';
         }
 
         function renderGlobalSettings() {
@@ -506,34 +475,6 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             });
         }
 
-        function populateUserSelects() {
-            var users = serverStatus.Users || [];
-            var exclSel = view.querySelector('#fExcludePlayedUser');
-            var plSel = view.querySelector('#fPlaylistUser');
-            var profSel = view.querySelector('#fProfileUser');
-
-            exclSel.innerHTML = '<option value="">不按观看状态过滤（多用户共享）</option>';
-            plSel.innerHTML = '<option value="">自动使用默认管理员</option>';
-            profSel.innerHTML = '<option value="">全站所有用户（默认）</option>';
-
-            users.forEach(function (u) {
-                var o1 = document.createElement('option');
-                o1.value = u.Id;
-                o1.textContent = u.Name;
-                exclSel.appendChild(o1);
-
-                var o2 = document.createElement('option');
-                o2.value = u.Id;
-                o2.textContent = u.Name;
-                plSel.appendChild(o2);
-
-                var o3 = document.createElement('option');
-                o3.value = u.Id;
-                o3.textContent = '仅按用户「' + u.Name + '」的记录推荐';
-                profSel.appendChild(o3);
-            });
-        }
-
         function renderLibraryCheckboxes(selectedCsv) {
             var box = view.querySelector('#fLibrariesBox');
             var selected = {};
@@ -549,28 +490,6 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 return '<label class="checkboxContainer" style="margin:0;">' +
                     '<input is="emby-checkbox" type="checkbox" class="dp-lib-cb" value="' + escapeHtml(l.Id) + '"' + checked + ' />' +
                     '<span>' + escapeHtml(l.Name) + typeTag + '</span>' +
-                    '</label>';
-            }).join('');
-        }
-
-        function renderCoupleUserCheckboxes(selectedCsv) {
-            var box = view.querySelector('#fCoupleUsersBox');
-            if (!box) return;
-            var selected = {};
-            parseCsv(selectedCsv).forEach(function (id) {
-                var n = normUid(id);
-                if (n) selected[n] = true;
-            });
-            var users = serverStatus.Users || [];
-            if (!users.length) {
-                box.innerHTML = '<span class="dp-muted">未读取到用户列表</span>';
-                return;
-            }
-            box.innerHTML = users.map(function (u) {
-                var checked = selected[normUid(u.Id)] ? ' checked="checked"' : '';
-                return '<label class="checkboxContainer" style="margin:0;">' +
-                    '<input is="emby-checkbox" type="checkbox" class="dp-couple-cb" value="' + escapeHtml(u.Id) + '"' + checked + ' />' +
-                    '<span>' + escapeHtml(u.Name) + '</span>' +
                     '</label>';
             }).join('');
         }
@@ -612,18 +531,14 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     ? libIds.map(function (id) { return libMap[id] || ('#' + id); }).join(', ')
                     : '全部媒体库';
                 var mediaLabel = r.MediaTypes === 'Series' ? '剧集' : (r.MediaTypes === 'Both' ? '影剧混合' : '电影');
-                var outLabel = r.OutputType === 'Playlist' ? '个人播放列表' : (r.OutputType === 'VirtualOnly' ? '仅首页为你推荐' : '公共合集');
-                var perUserEnabled = r.OutputType === 'VirtualOnly' || !!r.EnablePerUserPicks;
                 var perUserNum = st ? (Number(st.PerUserCount) || 0) : 0;
-                var perUserBadge = perUserEnabled
-                    ? ('<span class="dp-badge">为你推荐' + (perUserNum > 0 ? (' · ' + escapeHtml(perUserNum) + '人独立') : ' · 已开启') + '</span>')
-                    : '';
-                var syncHint = (r.OutputType !== 'VirtualOnly' && perUserEnabled)
-                    ? ' ｜ 点“换一批”同步更新公共合集与所有人的「为你推荐」'
-                    : '';
+                var perUserLlmNum = st ? (Number(st.PerUserLlmCount) || 0) : 0;
+                var fallbackNum = st ? (Number(st.FallbackCount) || 0) : 0;
+                var perUserBadge = '<span class="dp-badge">为你推荐' + (perUserNum > 0 ? (' · ' + escapeHtml(perUserNum) + '人独立') : '') + '</span>';
+                var llmSuffix = perUserLlmNum > 0 ? ('，AI 选片 ' + perUserLlmNum + ' 人') : '';
                 var lastInfo = st && st.LastDate
-                    ? ('上次刷新: ' + st.LastDate + '（当前 ' + (Number(st.CurrentCount) || 0) + ' 部 / 冷却 ' + (Number(st.CooldownTrackedCount) || 0) + ' 部）' + syncHint)
-                    : ('尚未刷新' + syncHint);
+                    ? ('上次刷新: ' + st.LastDate + '（专属推荐 ' + perUserNum + ' 人' + llmSuffix + ' / 兜底 ' + fallbackNum + ' 部 / 冷却 ' + (Number(st.CooldownTrackedCount) || 0) + ' 部）')
+                    : '尚未刷新';
 
                 var modeMap = { SmartTaste: '智能口味', Balanced: '均衡随机', TopRated: '高分优先', Random: '纯随机' };
                 var archMap = { Cinema: '普通影剧库', Anime: '动漫番剧库', Documentary: '纪录片库', '4KShowcase': '4K试机库', AdultCollector: '个人收藏库' };
@@ -633,25 +548,18 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 if (r.MediaTypes === 'Both' && Number(r.MovieRatioPercent) > 0) details.push('电影' + r.MovieRatioPercent + '%');
                 if (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') details.push(archMap[r.LibraryArchetype] || r.LibraryArchetype);
 
-                var themeBlock = (st && st.LastTheme)
-                    ? ('<div class="dp-rule-theme">今日主题「' + escapeHtml(st.LastTheme) + '」' +
-                        (st.LastEditorial ? (' — ' + escapeHtml(st.LastEditorial.slice(0, 88)) + (st.LastEditorial.length > 88 ? '…' : '')) : '') +
-                        '</div>')
-                    : '';
-
                 return '<div class="dp-rule-row' + (r.Enabled ? '' : ' dp-disabled') + '" data-rule-id="' + escapeHtml(r.Id) + '">' +
                     '<div class="dp-rule-info">' +
                         '<div class="dp-rule-title">' +
                             '<span>' + escapeHtml(r.Name) + '</span>' +
                             '<span class="dp-badge ' + (r.Enabled ? '' : 'dp-badge-muted') + '">' + (r.Enabled ? '已启用' : '已停用') + '</span>' +
-                            '<span class="dp-badge dp-badge-blue">' + escapeHtml(outLabel) + '</span>' +
                             perUserBadge +
                             '<span class="dp-badge dp-badge-muted">' + escapeHtml(mediaLabel + ' · ' + r.Count + '部 · 冷却' + r.CooldownDays + '天') + '</span>' +
+                            '<span class="dp-badge dp-badge-blue">ID: ' + escapeHtml(r.Id) + '</span>' +
                         '</div>' +
                         '<div class="dp-rule-meta">' +
                             escapeHtml(libNames) + ' ｜ ' + escapeHtml(details.join(' · ')) + '<br/>' + escapeHtml(lastInfo) +
                         '</div>' +
-                        themeBlock +
                     '</div>' +
                     '<div class="dp-actions">' +
                         '<button is="emby-button" type="button" class="raised dp-btn-inline dp-btn-edit" data-rule-id="' + escapeHtml(r.Id) + '">编辑</button>' +
@@ -699,7 +607,6 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
 
         function fillEditorFields(r) {
             view.querySelector('#fName').value = r.Name || '';
-            view.querySelector('#fOutputType').value = r.OutputType || 'BoxSet';
             view.querySelector('#fMediaTypes').value = r.MediaTypes || 'Both';
             view.querySelector('#fSelectionMode').value = r.SelectionMode || 'SmartTaste';
             view.querySelector('#fLibraryArchetype').value = r.LibraryArchetype || 'Auto';
@@ -714,17 +621,11 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fIncludeTags').value = r.IncludeTags || '';
             view.querySelector('#fExcludeTags').value = r.ExcludeTags || '';
             view.querySelector('#fBoostTags').value = r.BoostTags || '';
-            view.querySelector('#fExcludePlayedUser').value = r.ExcludePlayedForUserId || '';
-            view.querySelector('#fPlaylistUser').value = r.PlaylistUserId || '';
-            view.querySelector('#fProfileUser').value = r.ProfileUserId || '';
             view.querySelector('#fMovieRatio').value = r.MovieRatioPercent != null ? r.MovieRatioPercent : 50;
             view.querySelector('#fDiversity').value = r.DiversityStrength != null ? r.DiversityStrength : 0.35;
             view.querySelector('#fExplorePct').value = r.ExplorationPercent != null ? r.ExplorationPercent : 25;
             view.querySelector('#fUseLlm').checked = !!r.UseLlm;
-            view.querySelector('#fWriteOverview').checked = r.WriteBoxSetOverview !== false;
             view.querySelector('#fCuratorPrompt').value = r.CuratorPrompt || '';
-            view.querySelector('#fEnablePerUser').checked = !!r.EnablePerUserPicks;
-            view.querySelector('#fEnablePerUserLlm').checked = r.EnablePerUserLlm !== false;
             view.querySelector('#fEnableRichDims').checked = r.EnableRichDimensions !== false;
             view.querySelector('#fAllowRewatch').checked = r.AllowNostalgiaRewatch !== false;
             view.querySelector('#fEnabled').checked = r.Enabled !== false;
@@ -732,17 +633,14 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             view.querySelector('#fPreferChineseAudio').checked = !!r.PreferChineseAudio;
 
             renderLibraryCheckboxes(r.LibraryIds || '');
-            renderCoupleUserCheckboxes(r.CoupleUserIds || '');
             syncRuleEditorVisibility();
 
-            // Auto-expand collapsible sections only when non-default values are already configured
             var hasFilters = !!(Number(r.MinYear) > 0 || Number(r.MaxYear) > 0 ||
-                r.IncludeGenres || r.ExcludeGenres || r.IncludeTags || r.ExcludeTags ||
-                r.BoostTags || r.ExcludePlayedForUserId);
+                r.IncludeGenres || r.ExcludeGenres || r.IncludeTags || r.ExcludeTags || r.BoostTags);
             var hasAdvanced = !!((r.SelectionMode && r.SelectionMode !== 'SmartTaste') ||
                 (r.LibraryArchetype && r.LibraryArchetype !== 'Auto') ||
-                r.ProfileUserId || r.CoupleUserIds ||
-                r.EnableRichDimensions === false || r.AllowNostalgiaRewatch === false || r.DedupByWork === false);
+                r.EnableRichDimensions === false || r.AllowNostalgiaRewatch === false ||
+                r.DedupByWork === false || r.PreferChineseAudio === true);
 
             view.querySelector('#dpFiltersDetails').open = hasFilters;
             view.querySelector('#dpAdvancedDetails').open = hasAdvanced;
@@ -764,7 +662,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
         function readRuleFromEditor() {
             var name = (view.querySelector('#fName').value || '').trim();
             if (!name) {
-                toast('请填写规则 / 目标合集名称');
+                toast('请填写规则名称');
                 return null;
             }
             var minYear = parseBoundedNumber(view.querySelector('#fMinYear').value, 0, 0, 2100, false);
@@ -779,21 +677,13 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 if (cb.checked) selectedLibs.push(cb.value);
             });
 
-            var selectedCouple = [];
-            view.querySelectorAll('.dp-couple-cb').forEach(function (cb) {
-                if (cb.checked) selectedCouple.push(cb.value);
-            });
-
             var existingIdx = editingRuleId ? findRuleIndexById(editingRuleId) : -1;
             var baseRule = existingIdx >= 0 ? currentConfig.Rules[existingIdx] : createDefaultRule();
-            var outType = view.querySelector('#fOutputType').value || 'BoxSet';
 
-            return Object.assign({}, baseRule, {
+            return {
                 Id: (existingIdx >= 0 && baseRule.Id) ? baseRule.Id : genUniqueId(),
                 Enabled: !!view.querySelector('#fEnabled').checked,
                 Name: name,
-                OutputType: outType,
-                PlaylistUserId: view.querySelector('#fPlaylistUser').value || '',
                 MediaTypes: view.querySelector('#fMediaTypes').value || 'Both',
                 LibraryIds: selectedLibs.join(','),
                 LibraryArchetype: view.querySelector('#fLibraryArchetype').value || 'Auto',
@@ -805,26 +695,20 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 IncludeTags: (view.querySelector('#fIncludeTags').value || '').trim(),
                 ExcludeTags: (view.querySelector('#fExcludeTags').value || '').trim(),
                 BoostTags: (view.querySelector('#fBoostTags').value || '').trim(),
-                ExcludePlayedForUserId: view.querySelector('#fExcludePlayedUser').value || '',
                 Count: parseBoundedNumber(view.querySelector('#fCount').value, 30, 1, 500, false),
                 CooldownDays: parseBoundedNumber(view.querySelector('#fCooldownDays').value, 20, 0, 365, false),
                 MaxPerLeadPerson: parseBoundedNumber(view.querySelector('#fMaxPerLead').value, 1, 0, 50, false),
                 SelectionMode: view.querySelector('#fSelectionMode').value || 'SmartTaste',
-                ProfileUserId: view.querySelector('#fProfileUser').value || '',
-                CoupleUserIds: selectedCouple.join(','),
                 MovieRatioPercent: parseBoundedNumber(view.querySelector('#fMovieRatio').value, 50, 0, 100, false),
                 DiversityStrength: parseBoundedNumber(view.querySelector('#fDiversity').value, 0.35, 0, 0.8, true),
                 ExplorationPercent: parseBoundedNumber(view.querySelector('#fExplorePct').value, 25, 0, 60, false),
                 UseLlm: !!view.querySelector('#fUseLlm').checked,
-                WriteBoxSetOverview: !!view.querySelector('#fWriteOverview').checked,
                 CuratorPrompt: (view.querySelector('#fCuratorPrompt').value || '').trim(),
-                EnablePerUserPicks: outType === 'VirtualOnly' ? true : !!view.querySelector('#fEnablePerUser').checked,
-                EnablePerUserLlm: !!view.querySelector('#fEnablePerUserLlm').checked,
                 EnableRichDimensions: !!view.querySelector('#fEnableRichDims').checked,
                 AllowNostalgiaRewatch: !!view.querySelector('#fAllowRewatch').checked,
                 DedupByWork: !!view.querySelector('#fDedupByWork').checked,
                 PreferChineseAudio: !!view.querySelector('#fPreferChineseAudio').checked
-            });
+            };
         }
 
         function loadAll() {
@@ -840,7 +724,6 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                 if (!Array.isArray(currentConfig.Rules)) currentConfig.Rules = [];
                 ensureDefaults(currentConfig);
                 serverStatus = arr[1] || { Libraries: [], Users: [], RuleStatuses: [] };
-                populateUserSelects();
                 renderGlobalSettings();
                 renderRulesList();
                 setBusy(false);
@@ -945,8 +828,7 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
                     showBanner('没有可执行的已启用规则。', false);
                 } else {
                     var lines = results.map(function (r) {
-                        var idPart = r.TargetId ? (' [' + r.OutputType + ' ID=' + r.TargetId + ']') : '';
-                        return r.RuleName + idPart + '：' + r.Message;
+                        return r.RuleName + '：' + r.Message;
                     });
                     showBanner(lines.join('\n'), false);
                 }
@@ -1002,11 +884,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             }
         });
 
-        view.querySelector('#fOutputType').addEventListener('change', syncRuleEditorVisibility);
         view.querySelector('#fMediaTypes').addEventListener('change', syncRuleEditorVisibility);
         view.querySelector('#fSelectionMode').addEventListener('change', syncRuleEditorVisibility);
         view.querySelector('#fUseLlm').addEventListener('change', syncRuleEditorVisibility);
-        view.querySelector('#fEnablePerUser').addEventListener('change', syncRuleEditorVisibility);
 
         // Rules list actions
         view.querySelector('#btnNewRule').addEventListener('click', function () {
@@ -1027,9 +907,9 @@ define(['loading', 'toast', 'emby-input', 'emby-button', 'emby-select', 'emby-ch
             btn.addEventListener('click', function () {
                 if (isBusy) return;
                 var p = btn.getAttribute('data-preset');
-                if (p === 'mixed') fillEditorFields(createDefaultRule({ Name: '今日推荐', MediaTypes: 'Both', Count: 30, CooldownDays: 20 }));
-                else if (p === 'movie') fillEditorFields(createDefaultRule({ Name: '每日电影精选', MediaTypes: 'Movie', Count: 30, CooldownDays: 30 }));
-                else if (p === 'series') fillEditorFields(createDefaultRule({ Name: '每日剧集精选', MediaTypes: 'Series', Count: 20, CooldownDays: 30, MaxPerLeadPerson: 2 }));
+                if (p === 'mixed') fillEditorFields(createDefaultRule({ Name: '为你推荐', MediaTypes: 'Both', Count: 30, CooldownDays: 20 }));
+                else if (p === 'movie') fillEditorFields(createDefaultRule({ Name: '每日电影推荐', MediaTypes: 'Movie', Count: 30, CooldownDays: 30 }));
+                else if (p === 'series') fillEditorFields(createDefaultRule({ Name: '每日剧集推荐', MediaTypes: 'Series', Count: 20, CooldownDays: 30, MaxPerLeadPerson: 2 }));
             });
         });
 

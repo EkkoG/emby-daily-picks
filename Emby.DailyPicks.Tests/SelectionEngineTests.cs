@@ -68,13 +68,12 @@ namespace Emby.DailyPicks.Tests
                 MinYear = 2015,
                 MaxYear = 2024,
                 IncludeGenres = "悬疑",
-                ExcludePlayedForUserId = "user-1",
                 Count = 20,
                 CooldownDays = 30,
                 MaxPerLeadPerson = 0,
             };
 
-            var res = SelectionEngine.SelectDailyItems(rule, catalog, null, new DateTime(2026, 12, 18), false);
+            var res = SelectionEngine.SelectDailyItems(rule, catalog, null, new DateTime(2026, 12, 18), false, excludePlayedItems: true);
 
             Assert.True(res.Rotated);
             Assert.NotEmpty(res.Selected);
@@ -238,8 +237,6 @@ namespace Emby.DailyPicks.Tests
                 CooldownDays = 0,
                 MaxPerLeadPerson = 1,
                 SelectionMode = "SmartTaste",
-                ProfileUserId = "u1",
-                ExcludePlayedForUserId = "u1",
                 DiversityStrength = 0.30,
                 ExplorationPercent = 0, // Pure Exploit + Freshness to test Taste + CF directly
                 DedupByWork = true,
@@ -253,7 +250,9 @@ namespace Emby.DailyPicks.Tests
                 forceRotate: false,
                 customSeed: 7,
                 profileContextItems: items,
-                interactions: interactions);
+                interactions: interactions,
+                targetUserId: "u1",
+                excludePlayedItems: true);
 
             Assert.Equal(2, res.Selected.Count);
             Assert.Contains(res.Selected, x => x.InternalId == 2); // Interstellar via TF-IDF taste
@@ -261,7 +260,7 @@ namespace Emby.DailyPicks.Tests
         }
 
         [Fact]
-        public void LlmCurator_Rejects_Hallucinated_Ids_Enforces_Ratio_And_Formats_Overview()
+        public void LlmCurator_Rejects_Hallucinated_Ids_And_Enforces_Ratio()
         {
             var recalled = new List<CandidateItem>
             {
@@ -305,10 +304,7 @@ namespace Emby.DailyPicks.Tests
             Assert.Equal(2, outcome.Selected.Count(x => x.MediaType == "Movie"));
             Assert.Equal(2, outcome.Selected.Count(x => x.MediaType == "Series"));
             Assert.Contains(outcome.Selected, x => x.InternalId == 202); // Auto-backfilled from SmartTaste recall!
-
-            var ov = LlmCurator.FormatBoxSetOverview(new DateTime(2026, 12, 18), outcome.Theme, outcome.Editorial, outcome.Selected, outcome.ReasonsById);
-            Assert.Contains("权谋与秩序的博弈", ov);
-            Assert.Contains("《教父》", ov);
+            Assert.True(outcome.ReasonsById.ContainsKey(101));
         }
 
         [Fact]
@@ -382,7 +378,6 @@ namespace Emby.DailyPicks.Tests
                 CooldownDays = 0,
                 MaxPerLeadPerson = 1,
                 SelectionMode = "SmartTaste",
-                ProfileUserId = "u1",
                 EnableRichDimensions = true,
                 AllowNostalgiaRewatch = true,
                 ExplorationPercent = 0,
@@ -397,7 +392,8 @@ namespace Emby.DailyPicks.Tests
                 forceRotate: false,
                 customSeed: 123,
                 profileContextItems: items,
-                interactions: interactions);
+                interactions: interactions,
+                targetUserId: "u1");
 
             Assert.Equal(3, res.Selected.Count);
             Assert.Contains(res.Selected, x => x.InternalId == 3); // Buzz + Cult SciFi wins!
@@ -443,7 +439,6 @@ namespace Emby.DailyPicks.Tests
                 CooldownDays = 0,
                 MaxPerLeadPerson = 1,
                 SelectionMode = "SmartTaste",
-                ProfileUserId = "u1",
                 EnableRichDimensions = true,
                 ExplorationPercent = 0,
                 DiversityStrength = 0.25,
@@ -458,7 +453,8 @@ namespace Emby.DailyPicks.Tests
                 forceRotate: false,
                 customSeed: 77,
                 profileContextItems: items,
-                interactions: interactions);
+                interactions: interactions,
+                targetUserId: "u1");
 
             Assert.Equal(3, res.Selected.Count);
             var dune2 = res.Selected.FirstOrDefault(x => x.InternalId == 2);
@@ -538,7 +534,6 @@ namespace Emby.DailyPicks.Tests
                 CooldownDays = 0,
                 MaxPerLeadPerson = 1,
                 SelectionMode = "SmartTaste",
-                ProfileUserId = "u1",
                 EnableRichDimensions = true,
                 AllowNostalgiaRewatch = true,
                 ExplorationPercent = 20,
@@ -555,7 +550,8 @@ namespace Emby.DailyPicks.Tests
                 customSeed: 99,
                 profileContextItems: items,
                 interactions: interactions,
-                externalContext: extCtx);
+                externalContext: extCtx,
+                targetUserId: "u1");
 
             Assert.Equal(5, res.Selected.Count);
             var wild = res.Selected.FirstOrDefault(x => x.InternalId == 5);
@@ -736,13 +732,12 @@ namespace Emby.DailyPicks.Tests
                 Count = 1,
                 CooldownDays = 0,
                 SelectionMode = "SmartTaste",
-                ProfileUserId = "u1",
                 ExplorationPercent = 0,
                 DiversityStrength = 0.2,
             };
 
             var pool = items.Where(x => x.InternalId >= 7).ToList();
-            var res = SelectionEngine.SelectDailyItems(rule, pool, null, today, false, customSeed: 11, profileContextItems: items, interactions: interactions);
+            var res = SelectionEngine.SelectDailyItems(rule, pool, null, today, false, customSeed: 11, profileContextItems: items, interactions: interactions, targetUserId: "u1");
             Assert.Single(res.Selected);
             Assert.Equal(7, res.Selected[0].InternalId);
         }
@@ -766,9 +761,9 @@ namespace Emby.DailyPicks.Tests
                 new UserInteraction { UserId = "u1", ItemInternalId = 10, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-2) },
             };
 
-            var ruleU1 = new PickRule { Id = "fr1", Name = "U1", MediaTypes = "Movie", MinRating = 8.0, Count = 2, CooldownDays = 0, SelectionMode = "SmartTaste", ProfileUserId = "u1", ExplorationPercent = 0 };
+            var ruleU1 = new PickRule { Id = "fr1", Name = "U1", MediaTypes = "Movie", MinRating = 8.0, Count = 2, CooldownDays = 0, SelectionMode = "SmartTaste", ExplorationPercent = 0 };
             var unwatchedU1 = items.Where(x => x.InternalId >= 11).ToList();
-            var resU1 = SelectionEngine.SelectDailyItems(ruleU1, unwatchedU1, null, today, false, customSeed: 5, profileContextItems: items, interactions: interactions);
+            var resU1 = SelectionEngine.SelectDailyItems(ruleU1, unwatchedU1, null, today, false, customSeed: 5, profileContextItems: items, interactions: interactions, targetUserId: "u1");
 
             var dune2 = resU1.Selected.FirstOrDefault(x => x.InternalId == 12);
             Assert.NotNull(dune2);
@@ -851,7 +846,7 @@ namespace Emby.DailyPicks.Tests
         }
 
         [Fact]
-        public void V6_ImdbStream_TheatricalPrequel_WatchlistRss_CoupleOverlap_And_PaletteCleanser()
+        public void V6_ImdbStream_TheatricalPrequel_WatchlistRss_And_PaletteCleanser()
         {
             // 1. IMDb TSV streaming filter retains ONLY local library IDs
             var tsv = "tconst\taverageRating\tnumVotes\ntt0111161\t9.3\t2900000\ntt9999999\t4.0\t12\ntt0068646\t9.2\t2000000\n";
@@ -881,18 +876,13 @@ namespace Emby.DailyPicks.Tests
             Assert.Contains("Movie:27205", wl.TmdbKeys);
             Assert.Contains("盗梦空间", wl.NormalizedTitles);
 
-            // 4. Couple Golden Overlap + Binge-Fatigue Palette Cleanser
+            // 4. Binge-Fatigue Palette Cleanser for a single user who watched consecutive dark crime films
             var today = new DateTime(2026, 12, 19);
             var catalog = new List<CandidateItem>
             {
-                // u1 watched dark crime 1 & 2 recently (triggers Binge Fatigue!)
                 new CandidateItem { InternalId = 1, Name = "Dark 1", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "犯罪", "悬疑" }, LeadPerson = "D1", DedupKey = "c1" },
                 new CandidateItem { InternalId = 2, Name = "Dark 2", MediaType = "Movie", CommunityRating = 8.4, Genres = new List<string> { "惊悚", "犯罪" }, LeadPerson = "D2", DedupKey = "c2" },
-                // u2 loves Sci-Fi & Comedy
-                new CandidateItem { InternalId = 3, Name = "U2 Fav", MediaType = "Movie", CommunityRating = 8.5, Genres = new List<string> { "科幻", "喜剧" }, LeadPerson = "D3", DedupKey = "c3" },
-                // Overlap gem: Sci-Fi + Suspense (appeals to BOTH u1 & u2, neither watched!)
-                new CandidateItem { InternalId = 4, Name = "Couple Overlap Gem", MediaType = "Movie", CommunityRating = 8.6, Genres = new List<string> { "科幻", "悬疑" }, LeadPerson = "D4", DedupKey = "c4" },
-                // Upbeat light comedy (Palette Cleanser!)
+                new CandidateItem { InternalId = 3, Name = "SciFi Suspense", MediaType = "Movie", CommunityRating = 8.6, Genres = new List<string> { "科幻", "悬疑" }, LeadPerson = "D3", DedupKey = "c3" },
                 new CandidateItem { InternalId = 5, Name = "Light Comedy", MediaType = "Movie", CommunityRating = 8.3, RuntimeMinutes = 92, Genres = new List<string> { "喜剧", "音乐" }, LeadPerson = "D5", DedupKey = "c5" },
             };
             for (var i = 6; i <= 14; i++)
@@ -904,28 +894,24 @@ namespace Emby.DailyPicks.Tests
             {
                 new UserInteraction { UserId = "u1", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-2) },
                 new UserInteraction { UserId = "u1", ItemInternalId = 2, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-1) },
-                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-3) },
             };
 
             var rule = new PickRule
             {
-                Id = "couple_v6",
-                Name = "Couple Night",
+                Id = "cleanser_v6",
+                Name = "为你推荐",
                 MediaTypes = "Movie",
                 MinRating = 7.5,
                 Count = 8,
                 CooldownDays = 0,
                 SelectionMode = "SmartTaste",
-                CoupleUserIds = "u1,u2",
                 EnableRichDimensions = true,
                 ExplorationPercent = 20,
             };
 
-            var res = SelectionEngine.SelectDailyItems(rule, catalog, null, today, false, customSeed: 21, profileContextItems: catalog, interactions: interactions, nowUtcOverride: today);
+            var unwatchedPool = catalog.Where(x => x.InternalId > 2).ToList();
+            var res = SelectionEngine.SelectDailyItems(rule, unwatchedPool, null, today, false, customSeed: 21, profileContextItems: catalog, interactions: interactions, nowUtcOverride: today, targetUserId: "u1");
             Assert.Equal(8, res.Selected.Count);
-            // Neither u1's nor u2's already-watched movies appear in couple picks!
-            Assert.DoesNotContain(res.Selected, x => x.InternalId == 1 || x.InternalId == 2 || x.InternalId == 3);
-            Assert.Contains(res.Selected, x => x.InternalId == 4); // Couple Overlap Gem wins!
             Assert.Contains(res.Selected, x => x.InternalId == 5); // Palette Cleanser included!
         }
 
@@ -984,52 +970,6 @@ namespace Emby.DailyPicks.Tests
             Assert.Equal(12, res.Selected.Count);
             Assert.Equal(6, res.Selected.Count(x => x.MediaType == "Movie"));
             Assert.Equal(6, res.Selected.Count(x => x.MediaType == "Series"));
-        }
-
-        [Fact]
-        public void CoupleMode_NarrowUnwatchedPool_NeverReinjectsWatchedItemsInTopUp()
-        {
-            var today = new DateTime(2026, 12, 19);
-            var catalog = new List<CandidateItem>();
-            for (var i = 1; i <= 10; i++)
-            {
-                catalog.Add(new CandidateItem
-                {
-                    InternalId = i,
-                    Name = $"Film {i}",
-                    MediaType = "Movie",
-                    CommunityRating = 8.5,
-                    Genres = new List<string> { "科幻" },
-                    LeadPerson = $"P{i}",
-                    DedupKey = $"cp{i}",
-                });
-            }
-
-            // 4 items already watched by u1 or u2 -> only 6 unwatched remain while rule.Count == 8!
-            var interactions = new List<UserInteraction>
-            {
-                new UserInteraction { UserId = "u1", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-5) },
-                new UserInteraction { UserId = "u1", ItemInternalId = 2, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-4) },
-                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-3) },
-                new UserInteraction { UserId = "u2", ItemInternalId = 4, IsFavorite = true, Played = true, PlayCount = 1, LastPlayedDateUtc = today.AddDays(-2) },
-            };
-
-            var rule = new PickRule
-            {
-                Id = "couple_narrow",
-                Name = "Couple Narrow",
-                MediaTypes = "Movie",
-                MinRating = 7.0,
-                Count = 8,
-                CooldownDays = 0,
-                SelectionMode = "SmartTaste",
-                CoupleUserIds = "u1,u2",
-                EnableRichDimensions = true,
-            };
-
-            var res = SelectionEngine.SelectDailyItems(rule, catalog, null, today, false, customSeed: 31, profileContextItems: catalog, interactions: interactions, nowUtcOverride: today);
-            Assert.Equal(6, res.Selected.Count);
-            Assert.DoesNotContain(res.Selected, x => x.InternalId <= 4);
         }
 
         [Fact]
@@ -1226,10 +1166,10 @@ namespace Emby.DailyPicks.Tests
             // 1. Verify CN / HK / TW / EN Emby 4.8–4.11+ ActivityLog parser
             Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
                 "VideoPlaybackStopped",
-                "ciel 在 iPad 上停止播放 武林外传 - 邢捕头勇破杀鸡案",
+                "alice 在 iPad 上停止播放 武林外传 - 邢捕头勇破杀鸡案",
                 out var cnUser,
                 out var cnTitle));
-            Assert.Equal("ciel", cnUser);
+            Assert.Equal("alice", cnUser);
             Assert.Equal("武林外传 - 邢捕头勇破杀鸡案", cnTitle);
 
             Assert.True(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
@@ -1280,7 +1220,7 @@ namespace Emby.DailyPicks.Tests
 
             Assert.False(Emby.DailyPicks.Services.DailyPicksService.TryParseActivityPlayback(
                 "AuthenticationSucceeded",
-                "ciel 已在 Emby 上被验证",
+                "alice 已在 Emby 上被验证",
                 out _,
                 out _));
 
@@ -1338,8 +1278,6 @@ namespace Emby.DailyPicks.Tests
             {
                 Name = "为你推荐",
                 SelectionMode = "SmartTaste",
-                ProfileUserId = "u1",
-                ExcludePlayedForUserId = "u1",
                 Count = 1,
                 CooldownDays = 0,
                 EnableRichDimensions = true,
@@ -1359,7 +1297,9 @@ namespace Emby.DailyPicks.Tests
                     new UserInteraction { UserId = "u1", ItemInternalId = 101, Played = true, PlayCount = 1, IsManualMarked = true, LastPlayedDateUtc = now.AddMinutes(-10) },
                 },
                 profileContextItems: new List<CandidateItem> { itemA, itemB, scifiCand, romanceCand },
-                nowUtcOverride: now);
+                nowUtcOverride: now,
+                targetUserId: "u1",
+                excludePlayedItems: true);
             Assert.Single(resA.Selected);
             Assert.Equal(201, resA.Selected[0].InternalId);
 
@@ -1377,7 +1317,9 @@ namespace Emby.DailyPicks.Tests
                     new UserInteraction { UserId = "u1", ItemInternalId = 101, Played = true, PlayCount = 1, IsManualMarked = false, LastPlayedDateUtc = now.AddDays(-2) },
                 },
                 profileContextItems: new List<CandidateItem> { itemA, itemB, scifiCand, romanceCand },
-                nowUtcOverride: now);
+                nowUtcOverride: now,
+                targetUserId: "u1",
+                excludePlayedItems: true);
             Assert.Single(resB.Selected);
             Assert.Equal(202, resB.Selected[0].InternalId);
         }
@@ -1456,7 +1398,6 @@ namespace Emby.DailyPicks.Tests
             var history = new RuleHistory
             {
                 LastDate = "2026-12-18",
-                LastTheme = "冬夜冷峻悬疑",
                 RecentKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["tmdbm:329865"] = "2026-12-15",
@@ -1476,7 +1417,8 @@ namespace Emby.DailyPicks.Tests
                 scopedUserIds: new[] { "u1" },
                 prevHistory: history,
                 todayLocal: now.Date,
-                nowUtcOverride: now);
+                nowUtcOverride: now,
+                previousTheme: "冬夜冷峻悬疑");
 
             // 1. search_library finds hiddenGem outside recalled shortlist, never exposes forbiddenItem
             var searchOut = session.Execute("search_library", "{\"query\":\"维伦纽瓦\",\"media_type\":\"Movie\"}");
@@ -1768,30 +1710,7 @@ namespace Emby.DailyPicks.Tests
 
             var corpus = SmartRecommender.BuildSharedCorpus(new List<CandidateItem> { anchorRecalled, dune2, oneVoteJunk, unseenByTools }, includeRegion: true);
 
-            // 1. ResolveRuleScopedUserIds precedence: CoupleUserIds (>=2) ignores stale ProfileUserId
-            var coupleRule = new PickRule { ProfileUserId = "u1", CoupleUserIds = "u2,u3" };
-            var scoped = DailyPicksService.ResolveRuleScopedUserIds(coupleRule);
-            Assert.NotNull(scoped);
-            Assert.Contains("u2", scoped);
-            Assert.Contains("u3", scoped);
-            Assert.DoesNotContain("u1", scoped);
-
-            // 2. SelectionEngine EligiblePool excludes couplePlayedIds in Couple Mode
-            var sel = SelectionEngine.SelectDailyItems(
-                new PickRule { Name = "双人", MediaTypes = "Movie", Count = 2, CoupleUserIds = "u2,u3", SelectionMode = "SmartTaste" },
-                new List<CandidateItem> { anchorRecalled, dune2, oneVoteJunk },
-                null,
-                now.Date,
-                forceRotate: true,
-                interactions: new List<UserInteraction>
-                {
-                    new UserInteraction { UserId = "u2", ItemInternalId = 10, Played = true },
-                },
-                profileContextItems: new List<CandidateItem> { anchorRecalled, dune2, oneVoteJunk },
-                nowUtcOverride: now);
-            Assert.DoesNotContain(sel.EligiblePool, c => c.InternalId == 10);
-
-            // 3. LlmLibraryToolSession: fail-closed on empty non-null scope, preserves recalled SignalHits, Bayesian rank beats 1-vote junk
+            // LlmLibraryToolSession: fail-closed on empty non-null scope, preserves recalled SignalHits, Bayesian rank beats 1-vote junk
             var emptyScoped = new LlmLibraryToolSession(
                 new List<CandidateItem> { unscoredAnchorCopy, dune2, oneVoteJunk, unseenByTools },
                 new List<CandidateItem> { anchorRecalled },
@@ -1849,7 +1768,7 @@ namespace Emby.DailyPicks.Tests
         [Fact]
         public void LlmClient_AutoApiStyle_PrefersResponsesBeforeChatCompletions()
         {
-            var baseUri = new Uri("http://10.10.0.11:8080");
+            var baseUri = new Uri("http://192.0.2.10:8080");
 
             var autoAttempts = LlmClient.BuildEndpointAttempts(baseUri, "auto");
             Assert.Equal(2, autoAttempts.Count);
@@ -1951,16 +1870,16 @@ namespace Emby.DailyPicks.Tests
             };
 
             // Cold-start u1 (0 Emby interactions): prefers sciFi + wishPick over 1-star horror, and wishPick gets douban_wish_ready
-            var ruleU1 = new PickRule { Name = "u1", MediaTypes = "Movie", Count = 2, ProfileUserId = "u1", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
-            var picksU1 = SmartRecommender.SelectSmartTaste(ruleU1, pool, pool, new List<UserInteraction>(), null, 2, 0, now, new Random(42), extCtx, now.Date);
+            var ruleU1 = new PickRule { Name = "u1", MediaTypes = "Movie", Count = 2, SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
+            var picksU1 = SmartRecommender.SelectSmartTaste(ruleU1, pool, pool, new List<UserInteraction>(), null, 2, 0, now, new Random(42), extCtx, now.Date, targetUserId: "u1");
             Assert.DoesNotContain(picksU1, p => p.InternalId == 2);
             var pickedWishU1 = picksU1.FirstOrDefault(p => p.InternalId == 3);
             Assert.NotNull(pickedWishU1);
             Assert.Contains(pickedWishU1.SignalHits, h => h.Code == "douban_wish_ready");
 
             // User u2 must NOT receive u1's personal douban_wish_ready signal
-            var ruleU2 = new PickRule { Name = "u2", MediaTypes = "Movie", Count = 3, ProfileUserId = "u2", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
-            var picksU2 = SmartRecommender.SelectSmartTaste(ruleU2, pool, pool, new List<UserInteraction>(), null, 3, 0, now, new Random(42), extCtx, now.Date);
+            var ruleU2 = new PickRule { Name = "u2", MediaTypes = "Movie", Count = 3, SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
+            var picksU2 = SmartRecommender.SelectSmartTaste(ruleU2, pool, pool, new List<UserInteraction>(), null, 3, 0, now, new Random(42), extCtx, now.Date, targetUserId: "u2");
             var item3ForU2 = picksU2.First(p => p.InternalId == 3);
             Assert.DoesNotContain(item3ForU2.SignalHits, h => h.Code == "douban_wish_ready");
         }
@@ -1975,13 +1894,13 @@ namespace Emby.DailyPicks.Tests
             var cands = new List<CandidateItem> { itemA, itemB };
 
             // Case 1: Busy user u1 had NO Emby activity after prevDateStr (last active Dec 10) -> ActiveCount MUST remain 0
-            var idleIndex = new DailyPicksService.ActivityPlaybackIndex();
+            var idleIndex = new ActivityPlaybackIndex();
             idleIndex.RecordUserActive("u1", new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc));
             var afterIdle = DailyPicksService.UpdateActiveImpressions(null, new List<long> { 10L }, prevDateStr, cands, null, idleIndex, new[] { "u1" }, today);
             Assert.Empty(afterIdle);
 
             // Case 2: Active user u1 opened Emby on Dec 22 -> ActiveCount increments once, idempotent on same prevDateStr
-            var activeIndex = new DailyPicksService.ActivityPlaybackIndex();
+            var activeIndex = new ActivityPlaybackIndex();
             activeIndex.RecordUserActive("u1", new DateTime(2026, 12, 22, 12, 0, 0, DateTimeKind.Utc));
             var imp1 = DailyPicksService.UpdateActiveImpressions(null, new List<long> { 10L }, prevDateStr, cands, null, activeIndex, new[] { "u1" }, today);
             Assert.Equal(1, imp1["Movie:Tmdb:10"].ActiveCount);
@@ -1996,9 +1915,9 @@ namespace Emby.DailyPicks.Tests
             var counts = DailyPicksService.BuildActiveImpressionCounts(imp1, today);
             Assert.Equal(4, counts["Movie:Tmdb:10"]);
 
-            var rule = new PickRule { Name = "r", MediaTypes = "Movie", Count = 1, ProfileUserId = "u1", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
+            var rule = new PickRule { Name = "r", MediaTypes = "Movie", Count = 1, SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 };
             var extCtx = new ExternalContextInfo { ActiveImpressionCounts = counts };
-            var picked = SmartRecommender.SelectSmartTaste(rule, cands, cands, new List<UserInteraction>(), null, 1, 0, today, new Random(7), extCtx, today);
+            var picked = SmartRecommender.SelectSmartTaste(rule, cands, cands, new List<UserInteraction>(), null, 1, 0, today, new Random(7), extCtx, today, targetUserId: "u1");
             Assert.Single(picked);
             Assert.Equal(11L, picked[0].InternalId);
         }
@@ -2022,27 +1941,11 @@ namespace Emby.DailyPicks.Tests
                 new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 1, ExternalRating = 5, LastPlayedDateUtc = wednesday.AddDays(-2) },
             };
 
-            // Couple Mode must exclude IsExternalWatched items from EligiblePool (regression guard for P1-6)
-            var coupleSel = SelectionEngine.SelectDailyItems(
-                new PickRule { Name = "双人", MediaTypes = "Movie", Count = 2, CoupleUserIds = "u1,u2", SelectionMode = "SmartTaste" },
-                new List<CandidateItem> { dubMovie, peerFavMovie },
-                null,
-                wednesday.Date,
-                forceRotate: true,
-                interactions: new List<UserInteraction>
-                {
-                    new UserInteraction { UserId = "u1", ItemInternalId = 2, Played = false, IsExternalWatched = true, ExternalRating = 4 },
-                },
-                profileContextItems: new List<CandidateItem> { dubMovie, peerFavMovie },
-                nowUtcOverride: wednesday);
-            Assert.DoesNotContain(coupleSel.EligiblePool, c => c.InternalId == 2);
-
             var rule = new PickRule
             {
                 Name = "综合",
                 MediaTypes = "Both",
                 Count = 3,
-                ProfileUserId = "u1",
                 SelectionMode = "SmartTaste",
                 EnableRichDimensions = true,
                 PreferChineseAudio = true,
@@ -2050,7 +1953,7 @@ namespace Emby.DailyPicks.Tests
                 ExplorationPercent = 0,
             };
 
-            var picked = SmartRecommender.SelectSmartTaste(rule, pool, pool, interactions, null, 3, 0, wednesday, new Random(1), null, wednesday.Date);
+            var picked = SmartRecommender.SelectSmartTaste(rule, pool, pool, interactions, null, 3, 0, wednesday, new Random(1), null, wednesday.Date, targetUserId: "u1");
             Assert.Contains(picked.First(x => x.InternalId == 1).SignalHits, h => h.Code == "episodic_weekday");
             Assert.Contains(picked.First(x => x.InternalId == 2).SignalHits, h => h.Code == "chinese_audio");
             Assert.Contains(picked.First(x => x.InternalId == 3).SignalHits, h => h.Code == "peer_recent_fav");
@@ -2106,7 +2009,7 @@ namespace Emby.DailyPicks.Tests
             var extCtx = new ExternalContextInfo();
             extCtx.ExternalUserProfiles["uA"] = profileA;
             extCtx.ExternalUserProfiles["uB"] = profileB;
-            var rule = new PickRule { Name = "r", MediaTypes = "Movie", Count = 1, ProfileUserId = "uA", SelectionMode = "SmartTaste", EnableRichDimensions = true };
+            var rule = new PickRule { Name = "r", MediaTypes = "Movie", Count = 1, SelectionMode = "SmartTaste", EnableRichDimensions = true };
             var cand1 = new CandidateItem { InternalId = 1, Name = "候选甲", MediaType = "Movie", ProductionYear = 2021, CommunityRating = 8.0, VoteCount = 2000 };
             var cand2 = new CandidateItem { InternalId = 2, Name = "候选乙", MediaType = "Movie", ProductionYear = 2021, CommunityRating = 8.0, VoteCount = 2000 };
 
@@ -2161,11 +2064,122 @@ namespace Emby.DailyPicks.Tests
                 new UserInteraction { UserId = "uA", ItemInternalId = 2, IsExternalWatched = false, ExternalRating = 1 }, // self disliked!
             };
             var picked = SmartRecommender.SelectSmartTaste(
-                new PickRule { Name = "r", MediaTypes = "Movie", Count = 2, ProfileUserId = "uA", SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 },
+                new PickRule { Name = "r", MediaTypes = "Movie", Count = 2, SelectionMode = "SmartTaste", EnableRichDimensions = true, ExplorationPercent = 0 },
                 new[] { cand1, cand2 }, new[] { cand1, cand2 }, peerInteractions, null, 2, 0,
-                new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc), new Random(3), null, new DateTime(2026, 12, 23));
+                new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc), new Random(3), null, new DateTime(2026, 12, 23), targetUserId: "uA");
             Assert.Contains(picked.First(x => x.InternalId == 1).SignalHits, h => h.Code == "peer_douban_high_star");
             Assert.DoesNotContain(picked.First(x => x.InternalId == 2).SignalHits, h => h.Code == "peer_douban_high_star");
+        }
+
+        [Fact]
+        public void V7_BackwardCompatible_XmlConfig_And_ExplicitTargetUserIsolation()
+        {
+            // 1. Existing v6.x PickRule XML with removed shared-pool fields must deserialize cleanly without data loss
+            var legacyRuleXml = @"<?xml version=""1.0"" encoding=""utf-8""?>
+<PickRule xmlns:xsi=""http://www.w3.org/2001/XMLSchema-instance"" xmlns:xsd=""http://www.w3.org/2001/XMLSchema"">
+  <Id>today001</Id>
+  <Enabled>true</Enabled>
+  <Name>今日推荐</Name>
+  <OutputType>VirtualOnly</OutputType>
+  <PlaylistUserId>admin1</PlaylistUserId>
+  <MediaTypes>Both</MediaTypes>
+  <MinRating>7.5</MinRating>
+  <ExcludePlayedForUserId>u1</ExcludePlayedForUserId>
+  <Count>30</Count>
+  <CooldownDays>20</CooldownDays>
+  <SelectionMode>SmartTaste</SelectionMode>
+  <ProfileUserId>u1</ProfileUserId>
+  <CoupleUserIds>u1,u2</CoupleUserIds>
+  <UseLlm>true</UseLlm>
+  <CuratorPrompt>偏高口碑悬疑与科幻</CuratorPrompt>
+  <WriteBoxSetOverview>true</WriteBoxSetOverview>
+  <EnablePerUserPicks>true</EnablePerUserPicks>
+  <EnablePerUserLlm>true</EnablePerUserLlm>
+  <EnableRichDimensions>true</EnableRichDimensions>
+</PickRule>";
+
+            var serializer = new System.Xml.Serialization.XmlSerializer(typeof(PickRule));
+            using var reader = new System.IO.StringReader(legacyRuleXml);
+            var migratedRule = serializer.Deserialize(reader) as PickRule;
+            Assert.NotNull(migratedRule);
+            Assert.Equal("today001", migratedRule.Id);
+            Assert.Equal("今日推荐", migratedRule.Name);
+            Assert.True(migratedRule.UseLlm);
+            Assert.Equal("偏高口碑悬疑与科幻", migratedRule.CuratorPrompt);
+            Assert.Equal(30, migratedRule.Count);
+
+            // 2. Same PickRule produces isolated personalized picks for u1 vs u2 via explicit targetUserId without mutating rule
+            var today = new DateTime(2026, 12, 27);
+            var items = new List<CandidateItem>
+            {
+                new CandidateItem { InternalId = 1, Name = "星际穿越", MediaType = "Movie", CommunityRating = 9.0, VoteCount = 20000, Genres = new List<string> { "科幻", "太空" }, LeadPerson = "Nolan1", DedupKey = "v7-1" },
+                new CandidateItem { InternalId = 2, Name = "降临", MediaType = "Movie", CommunityRating = 8.4, VoteCount = 15000, Genres = new List<string> { "科幻", "太空" }, LeadPerson = "Villeneuve", DedupKey = "v7-2" },
+                new CandidateItem { InternalId = 3, Name = "爱在黎明破晓前", MediaType = "Movie", CommunityRating = 8.8, VoteCount = 12000, Genres = new List<string> { "爱情", "文艺" }, LeadPerson = "Linklater1", DedupKey = "v7-3" },
+                new CandidateItem { InternalId = 4, Name = "爱在日落黄昏时", MediaType = "Movie", CommunityRating = 8.7, VoteCount = 11000, Genres = new List<string> { "爱情", "文艺" }, LeadPerson = "Linklater2", DedupKey = "v7-4" },
+            };
+            var interactions = new List<UserInteraction>
+            {
+                new UserInteraction { UserId = "u1", ItemInternalId = 1, IsFavorite = true, Played = true, PlayCount = 2, LastPlayedDateUtc = today.AddDays(-5) },
+                new UserInteraction { UserId = "u2", ItemInternalId = 3, IsFavorite = true, Played = true, PlayCount = 2, LastPlayedDateUtc = today.AddDays(-5) },
+            };
+            var rule = new PickRule
+            {
+                Id = "today001",
+                Name = "为你推荐",
+                MediaTypes = "Movie",
+                MinRating = 7.5,
+                Count = 1,
+                CooldownDays = 0,
+                SelectionMode = "SmartTaste",
+                ExplorationPercent = 0,
+            };
+
+            var poolU1 = items.Where(x => x.InternalId != 1).ToList();
+            var poolU2 = items.Where(x => x.InternalId != 3).ToList();
+            var pickU1 = SelectionEngine.SelectDailyItems(rule, poolU1, null, today, forceRotate: false, customSeed: 19, profileContextItems: items, interactions: interactions, targetUserId: "u1");
+            var pickU2 = SelectionEngine.SelectDailyItems(rule, poolU2, null, today, forceRotate: false, customSeed: 19, profileContextItems: items, interactions: interactions, targetUserId: "u2");
+
+            Assert.Single(pickU1.Selected);
+            Assert.Single(pickU2.Selected);
+            Assert.Equal(2, pickU1.Selected[0].InternalId); // u1 gets Sci-Fi (降临)
+            Assert.Equal(4, pickU2.Selected[0].InternalId); // u2 gets Romance (爱在日落黄昏时)
+
+            // 3. Config fingerprint reflects surviving rule fields
+            var fp1 = SelectionEngine.ComputeRuleConfigFingerprint(rule);
+            rule.UseLlm = true;
+            var fp2 = SelectionEngine.ComputeRuleConfigFingerprint(rule);
+            Assert.NotEqual(fp1, fp2);
+
+            // 4. Existing v6.x Emby.DailyPicks.history.json with legacy BoxSet/global fields deserializes cleanly without losing UserPicks or RecentKeys
+            var legacyHistoryJson = @"{
+  ""LastDate"": ""2026-12-26"",
+  ""LastUpdatedUtc"": ""2026-12-26T20:00:00Z"",
+  ""LastTargetId"": ""71344"",
+  ""ConfigFingerprint"": ""OLD12345"",
+  ""LastTheme"": ""旧版全服主题"",
+  ""LastEditorial"": ""旧版合集导语"",
+  ""ManagedOverviewWritten"": true,
+  ""TodayItemIds"": [101, 102],
+  ""RecentKeys"": { ""Movie:Tmdb:101"": ""2026-12-26"" },
+  ""UserPicks"": {
+    ""u1"": {
+      ""LastDate"": ""2026-12-26"",
+      ""ConfigFingerprint"": ""OLD12345"",
+      ""UsedLlm"": true,
+      ""Theme"": ""个人冬夜悬疑"",
+      ""ItemIds"": [201, 202],
+      ""RecentKeys"": { ""Movie:Tmdb:201"": ""2026-12-26"" }
+    }
+  }
+}";
+            var deserializedHist = System.Text.Json.JsonSerializer.Deserialize<RuleHistory>(legacyHistoryJson);
+            Assert.NotNull(deserializedHist);
+            Assert.Equal("2026-12-26", deserializedHist.LastDate);
+            Assert.Equal(2, deserializedHist.TodayItemIds.Count);
+            Assert.True(deserializedHist.RecentKeys.ContainsKey("Movie:Tmdb:101"));
+            Assert.True(deserializedHist.UserPicks.ContainsKey("u1"));
+            Assert.Equal("个人冬夜悬疑", deserializedHist.UserPicks["u1"].Theme);
+            Assert.Equal(2, deserializedHist.UserPicks["u1"].ItemIds.Count);
         }
     }
 }
